@@ -398,6 +398,7 @@ export function WorkflowManagementTab({ employees, onShowMessage }: WorkflowMana
                   <option value="VARIATION_COSTING">Variation Costing</option>
                   <option value="CONTRACT_ADDENDUM">Contract Addendum</option>
                   <option value="CONTRACT_RENEWAL">Contract Renewal</option>
+                  <option value="FM_EMPLOYEE_VERIFICATION">FM Employee Verification (Strict SoD)</option>
                   <option value="FUTURE_MODULE">Future Module</option>
                 </select>
               </div>
@@ -412,6 +413,7 @@ export function WorkflowManagementTab({ employees, onShowMessage }: WorkflowMana
                   <option value="ACTIVATION">Contract Activation / Submit</option>
                   <option value="TERMINATION">Contract Termination</option>
                   <option value="RENEWAL">Contract Renewal / Term Extension</option>
+                  <option value="VERIFICATION">Employee Compliance Verification</option>
                 </select>
               </div>
 

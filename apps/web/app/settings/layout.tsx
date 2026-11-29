@@ -34,6 +34,12 @@ const SIDEBAR_ITEMS: SettingsSidebarItem[] = [
     permissions: ["manpower.calendars.manage", "manpower.calendars.approve"],
   },
   {
+    label: "Compliance Rules",
+    path: "/settings/compliance-rules",
+    icon: "verified_user",
+    permissions: ["compliance.rules.view", "compliance.rules.manage", "compliance.catalog.view"],
+  },
+  {
     label: "Workflow Setup",
     path: "/settings?tab=workflowManagement",
     icon: "flowsheet",

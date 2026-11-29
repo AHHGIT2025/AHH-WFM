@@ -14,6 +14,7 @@ import {
   AlertCircle
 } from "lucide-react";
 import Link from "next/link";
+import { EmployeeComplianceTab } from "./EmployeeComplianceTab";
 import {
   resolveEmployeeTradePosition,
   resolveLocationLabel,
@@ -183,7 +184,7 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<EmployeeApiResponse | null>(null);
-  const [activeTab, setActiveTab] = useState<"overview" | "schedule" | "leaves">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "schedule" | "leaves" | "compliance">("overview");
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -356,6 +357,16 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
                 {activeLeaves.length}
               </span>
             )}
+          </button>
+          <button
+            onClick={() => setActiveTab("compliance")}
+            className={`py-3 px-4 text-xs font-bold border-b-2 transition-colors ${
+              activeTab === "compliance"
+                ? "border-primary text-primary"
+                : "border-transparent text-on-surface-variant hover:text-on-surface"
+            }`}
+          >
+            Compliance & Documents
           </button>
         </div>
 
@@ -593,6 +604,14 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
                     </div>
                   )}
                 </div>
+              )}
+
+              {activeTab === "compliance" && employeeId && (
+                <EmployeeComplianceTab
+                  employeeId={employeeId}
+                  companyId={(emp as any)?.companyId || (emp as any)?.company?.id || null}
+                  operationType={(emp as any)?.operationType || (businessScope === "facility-management" ? "FACILITY_MANAGEMENT" : "SECURITY_GUARDING")}
+                />
               )}
             </>
           )}

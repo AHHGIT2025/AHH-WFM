@@ -3,6 +3,7 @@ import { WorkflowSourceAdapter, WorkflowBusinessSummary } from "./types";
 import { applyAddendumWorkflowTransition } from "@/lib/addendum-workflow";
 import { generateCostingSnapshot } from "@/lib/precontract-costing";
 import { generateProposalSnapshot } from "@/lib/precontract-proposal";
+import { FmEmployeeVerificationAdapter } from "./fm-compliance-adapters";
 
 async function resolveRequesterDisplayName(
   rawActor: string | null | undefined,
@@ -665,3 +666,4 @@ const RenewalAdapter: WorkflowSourceAdapter = {
   }
 };
 WorkflowAdapterRegistry.register(RenewalAdapter);
+WorkflowAdapterRegistry.register(FmEmployeeVerificationAdapter);

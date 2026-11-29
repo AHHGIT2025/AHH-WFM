@@ -395,7 +395,9 @@ export async function POST(request: Request) {
       passportIssueDate: passportIssueDate ? new Date(passportIssueDate) : undefined,
       passportIssuingCountry: passportIssuingCountry ? passportIssuingCountry.trim() : undefined,
       dateOfJoining: dateOfJoining ? new Date(dateOfJoining) : undefined,
-      sponsor: sponsor ? sponsor.trim() : undefined
+      sponsor: sponsor ? sponsor.trim() : undefined,
+      // FM-1A: New employee registration always starts as REGISTERED (HR registration/sync != deployment permission)
+      verificationStatus: "REGISTERED",
     } as any);
 
     const canView = canViewIdentity(auth.session?.user);

@@ -527,6 +527,21 @@ export function isAdminUser(user: { role?: string } | null | undefined): boolean
   return role === "ADMIN" || role === "SUPER_ADMIN";
 }
 
+export const FM1A_COMPLIANCE_PERMISSIONS = [
+  "compliance.catalog.view",
+  "compliance.catalog.manage",
+  "compliance.rules.view",
+  "compliance.rules.manage",
+  "compliance.documents.view",
+  "compliance.documents.upload",
+  "compliance.documents.verify",
+  "compliance.verification.submit",
+  "compliance.verification.review",
+  "compliance.verification.approve",
+  "compliance.verification.reject",
+  "compliance.audit.view",
+] as const;
+
 export const MANPOWER_ADMIN_IMPLIED_PERMISSIONS = new Set<string>([
   "manpower.view",
   "manpower.manage",
@@ -609,6 +624,11 @@ function isScopeBlockedForPermission(user: any, permissionKey: string): boolean 
     permissionKey.startsWith("facility.");
 
   if (isFacilityOnlyKey && disallowFM) {
+    return true;
+  }
+
+  // FM-1A compliance keys require at least one authorized operational scope
+  if (permissionKey.startsWith("compliance.") && disallowFM && disallowSG) {
     return true;
   }
 
