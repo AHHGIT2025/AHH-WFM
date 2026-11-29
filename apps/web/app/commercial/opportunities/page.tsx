@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useSession } from "next-auth/react";
 import { Card, Badge, Button, Input } from "@ahh-wfm/ui/src";
 import { canSubmitOpportunity, canApproveOpportunity } from "../../../lib/opportunity-workflow-helpers";
+import { normalizeClientListResponse } from "../../../lib/client-list-normalizer";
 import CommercialActivityFeedPanel from "../../../components/commercial/CommercialActivityFeedPanel";
 
 interface ProspectClient {
@@ -60,6 +61,9 @@ export default function OpportunitiesPage() {
   const [linkProspectId, setLinkProspectId] = useState<string>("");
   const [linkExistingClientId, setLinkExistingClientId] = useState<string>("");
   const [existingClients, setExistingClients] = useState<Array<{ id: string; name: string; operationType?: string; isActive?: boolean }>>([]);
+  const [eligibleProspects, setEligibleProspects] = useState<Array<{ id: string; name: string; duplicateCheckStatus?: string }>>([]);
+  const [clientOptionsLoading, setClientOptionsLoading] = useState<boolean>(false);
+  const [clientOptionsError, setClientOptionsError] = useState<string | null>(null);
   const [linkingClient, setLinkingClient] = useState<boolean>(false);
   const [linkClientError, setLinkClientError] = useState<string | null>(null);
   const [linkClientSuccess, setLinkClientSuccess] = useState<string | null>(null);
@@ -127,18 +131,37 @@ export default function OpportunitiesPage() {
     setLinkClientMode(detailCase.existingClientId ? "EXISTING" : "PROSPECT");
 
     const op = (detailCase.operationType || "SECURITY_GUARDING").toUpperCase();
-    const endpoint =
-      op === "FACILITY_MANAGEMENT"
-        ? "/api/v1/manpower/facility-management/clients"
-        : "/api/v1/manpower/security-guarding/clients";
+    const qs = new URLSearchParams({ operationType: op });
+    if (detailCase.companyId) qs.set("companyId", detailCase.companyId);
 
-    fetch(endpoint)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json) => {
-        const list = Array.isArray(json?.clients) ? json.clients : Array.isArray(json?.data) ? json.data : [];
-        setExistingClients(list.filter((c: any) => c && c.isActive !== false));
+    setClientOptionsLoading(true);
+    setClientOptionsError(null);
+    fetch(`/api/v1/commercial/opportunities/client-options?${qs.toString()}`)
+      .then(async (r) => {
+        if (r.status === 401 || r.status === 403) {
+          const errJson = await r.json().catch(() => ({}));
+          throw new Error(errJson.error || "Access denied: You do not have permission to load client options.");
+        }
+        if (!r.ok) {
+          const errJson = await r.json().catch(() => ({}));
+          throw new Error(errJson.error || `Failed to load client options (HTTP ${r.status}).`);
+        }
+        return r.json();
       })
-      .catch(() => setExistingClients([]));
+      .then((json) => {
+        const clientsList = normalizeClientListResponse<any>(json);
+        setExistingClients(clientsList.filter((c: any) => c && c.isActive !== false));
+        const prospectsList = Array.isArray(json?.prospects) ? json.prospects : [];
+        setEligibleProspects(prospectsList);
+      })
+      .catch((err: any) => {
+        setExistingClients([]);
+        setEligibleProspects([]);
+        setClientOptionsError(err.message || "Failed to load client options.");
+      })
+      .finally(() => {
+        setClientOptionsLoading(false);
+      });
   }, [detailCase?.id]);
 
   const handleSaveClientLink = async () => {
@@ -747,13 +770,20 @@ export default function OpportunitiesPage() {
                   <select
                     aria-label="Select Verified Prospect"
                     value={linkProspectId}
+                    disabled={clientOptionsLoading}
                     onChange={(e) => setLinkProspectId(e.target.value)}
                     className="flex-1 text-xs bg-surface-container-lowest border border-outline-variant rounded-md px-2.5 py-1.5 text-on-surface"
                   >
-                    <option value="">-- Select Verified Prospect --</option>
-                    {prospects.map((p) => (
+                    <option value="">
+                      {clientOptionsLoading
+                        ? "Loading eligible prospects..."
+                        : eligibleProspects.length === 0
+                        ? "-- No authorized eligible prospects available --"
+                        : "-- Select Eligible Prospect --"}
+                    </option>
+                    {eligibleProspects.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name}
+                        {p.name}{p.duplicateCheckStatus === "CLEARED" ? " (Verified)" : " (Pending Review)"}
                       </option>
                     ))}
                   </select>
@@ -761,10 +791,17 @@ export default function OpportunitiesPage() {
                   <select
                     aria-label="Select Existing Client Master"
                     value={linkExistingClientId}
+                    disabled={clientOptionsLoading}
                     onChange={(e) => setLinkExistingClientId(e.target.value)}
                     className="flex-1 text-xs bg-surface-container-lowest border border-outline-variant rounded-md px-2.5 py-1.5 text-on-surface"
                   >
-                    <option value="">-- Select Existing Client Master --</option>
+                    <option value="">
+                      {clientOptionsLoading
+                        ? "Loading authorized clients..."
+                        : existingClients.length === 0
+                        ? "-- No authorized active clients available --"
+                        : "-- Select Existing Client Master --"}
+                    </option>
                     {existingClients.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
@@ -776,7 +813,7 @@ export default function OpportunitiesPage() {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={linkingClient}
+                  disabled={linkingClient || clientOptionsLoading}
                   onClick={handleSaveClientLink}
                   className="text-xs whitespace-nowrap"
                 >
@@ -784,6 +821,9 @@ export default function OpportunitiesPage() {
                 </Button>
               </div>
 
+              {clientOptionsError && (
+                <div className="text-[11px] text-status-error font-medium">{clientOptionsError}</div>
+              )}
               {linkClientError && (
                 <div className="text-[11px] text-status-error font-medium">{linkClientError}</div>
               )}

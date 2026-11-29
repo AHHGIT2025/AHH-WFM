@@ -1,4 +1,5 @@
 import { prisma } from "@ahh-wfm/database";
+export { normalizeClientListResponse } from "./client-list-normalizer";
 
 export const UNLINKED_CLIENT_LABEL = "Client not linked";
 

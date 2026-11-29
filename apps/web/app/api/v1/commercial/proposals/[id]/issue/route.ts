@@ -69,7 +69,15 @@ export async function POST(
     const linkedExistingClientId = proposal.case?.existingClientId?.trim() || null;
     let hasVerifiedClient = false;
 
-    if (linkedProspectId && proposal.case?.prospectClient?.id === linkedProspectId) {
+    if (
+      linkedProspectId &&
+      proposal.case?.prospectClient?.id === linkedProspectId &&
+      proposal.case.prospectClient.isActive &&
+      proposal.case.prospectClient.duplicateCheckStatus !== "MATCH_FOUND" &&
+      (!proposal.case.prospectClient.operationType ||
+        !proposal.case.operationType ||
+        proposal.case.prospectClient.operationType === proposal.case.operationType)
+    ) {
       hasVerifiedClient = true;
     } else if (linkedExistingClientId) {
       const existingClient = await prisma.manpowerClient.findUnique({

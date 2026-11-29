@@ -331,14 +331,29 @@ export async function POST(request: Request) {
     if (cleanProspectId) {
       const prospect = await prisma.preContractProspectClient.findUnique({
         where: { id: cleanProspectId },
-        select: { id: true, name: true, companyId: true }
+        select: { id: true, name: true, companyId: true, operationType: true, isActive: true, duplicateCheckStatus: true }
       });
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
+      if (!prospect.isActive) {
+        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
+      }
+      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
+        return NextResponse.json(
+          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
+          { status: 400 }
+        );
+      }
       if (effectiveCompanyId && prospect.companyId && prospect.companyId !== effectiveCompanyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
+          { status: 403 }
+        );
+      }
+      if (prospect.operationType && prospect.operationType !== effectiveOpType) {
+        return NextResponse.json(
+          { error: `Forbidden: Prospect Client '${prospect.name}' belongs to ${prospect.operationType}, expected ${effectiveOpType}.` },
           { status: 403 }
         );
       }
@@ -473,14 +488,29 @@ export async function PATCH(request: Request) {
     if (prospectClientId !== undefined && nextProspectId) {
       const prospect = await prisma.preContractProspectClient.findUnique({
         where: { id: nextProspectId },
-        select: { id: true, name: true, companyId: true }
+        select: { id: true, name: true, companyId: true, operationType: true, isActive: true, duplicateCheckStatus: true }
       });
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
+      if (!prospect.isActive) {
+        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
+      }
+      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
+        return NextResponse.json(
+          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
+          { status: 400 }
+        );
+      }
       if (existing.companyId && prospect.companyId && prospect.companyId !== existing.companyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
+          { status: 403 }
+        );
+      }
+      if (prospect.operationType && existing.operationType && prospect.operationType !== existing.operationType) {
+        return NextResponse.json(
+          { error: `Forbidden: Prospect Client '${prospect.name}' belongs to ${prospect.operationType}, expected ${existing.operationType}.` },
           { status: 403 }
         );
       }
