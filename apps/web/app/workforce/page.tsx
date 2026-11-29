@@ -6,6 +6,7 @@ import { Card, Badge, Input, Button, Modal } from "@ahh-wfm/ui/src";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import { canViewWorkforceDirectory } from "@/lib/permissions";
+import { EmployeeDetailModal } from "@/components/workforce/EmployeeDetailModal";
 
 const countriesList = [
   "Qatar",
@@ -304,6 +305,7 @@ export default function WorkforcePage() {
 
   // Bulk Upload states
   const [bulkFile, setBulkFile] = useState<File | null>(null);
+  const [complianceModalEmp, setComplianceModalEmp] = useState<any | null>(null);
   const [bulkPreviewData, setBulkPreviewData] = useState<any>(null);
   const [bulkUploadError, setBulkUploadError] = useState("");
   const [updateExisting, setUpdateExisting] = useState(false);
@@ -1364,6 +1366,15 @@ export default function WorkforcePage() {
             </button>
           </div>
 
+          <Link href="/workforce/verification-queue">
+            <Button
+              variant="workflow"
+              className="font-bold flex items-center gap-1.5 text-xs"
+            >
+              <span className="material-symbols-outlined text-[18px] w-4 h-4">verified_user</span>
+              <span>Verification Queue</span>
+            </Button>
+          </Link>
           <Button
             variant="secondary"
             onClick={() => {
@@ -1681,6 +1692,13 @@ export default function WorkforcePage() {
                 >
                   Edit Profile
                 </Button>
+                <Button
+                  variant="workflow"
+                  className="font-bold text-xs py-1.5 px-3"
+                  onClick={() => { setComplianceModalEmp(emp); }}
+                >
+                  Compliance
+                </Button>
                 {!isEmpActive ? (
                   (isStrictAdmin || isSessionAdminOrHR) && (
                     <Button
@@ -1832,6 +1850,13 @@ export default function WorkforcePage() {
                             onClick={() => { openEditModal(emp); }}
                           >
                             Edit Profile
+                          </Button>
+                          <Button
+                            variant="workflow"
+                            className="font-bold text-xs py-1 px-2.5"
+                            onClick={() => { setComplianceModalEmp(emp); }}
+                          >
+                            Compliance
                           </Button>
                           {!isEmpActive ? (
                             (isStrictAdmin || isSessionAdminOrHR) && (
@@ -3962,6 +3987,20 @@ export default function WorkforcePage() {
           </div>
         </form>
       </Modal>
+
+      {/* FM-1A Employee Compliance & Details Modal */}
+      <EmployeeDetailModal
+        employeeId={complianceModalEmp?.id || null}
+        isOpen={Boolean(complianceModalEmp)}
+        onClose={() => setComplianceModalEmp(null)}
+        initialData={complianceModalEmp}
+        businessScope={
+          (complianceModalEmp as any)?.operationType === "FACILITY_MANAGEMENT"
+            ? "facility-management"
+            : "security-guarding"
+        }
+        initialTab="compliance"
+      />
     </div>
   );
 }

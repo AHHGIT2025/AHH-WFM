@@ -172,6 +172,7 @@ interface EmployeeDetailModalProps {
   employeeId: string | null;
   initialData?: EmployeeDetailData | null;
   businessScope?: "security-guarding" | "facility-management" | string;
+  initialTab?: "overview" | "schedule" | "leaves" | "compliance";
 }
 
 export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
@@ -179,12 +180,19 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
   onClose,
   employeeId,
   initialData,
-  businessScope = "security-guarding"
+  businessScope = "security-guarding",
+  initialTab = "overview"
 }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<EmployeeApiResponse | null>(null);
-  const [activeTab, setActiveTab] = useState<"overview" | "schedule" | "leaves" | "compliance">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "schedule" | "leaves" | "compliance">(initialTab);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
