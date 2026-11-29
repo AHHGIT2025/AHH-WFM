@@ -1,12 +1,17 @@
-import { prisma } from "@ahh-wfm/database";
+import { prisma, Prisma } from "@ahh-wfm/database";
 import { mockDb } from "@ahh-wfm/mock-data";
+import { NextRequest } from "next/server";
 import { getServerSession } from "next-auth/next";
 import { GET as getClientOptions } from "../../apps/web/app/api/v1/commercial/opportunities/client-options/route";
 import {
   GET as getOpportunities,
+  POST as postOpportunity,
   PATCH as patchOpportunity,
 } from "../../apps/web/app/api/v1/commercial/opportunities/route";
+import { POST as postProposalIssue } from "../../apps/web/app/api/v1/commercial/proposals/[id]/issue/route";
 import { normalizeClientListResponse } from "../../apps/web/lib/commercial-client-resolution";
+
+const Decimal = Prisma.Decimal;
 
 jest.mock("next-auth/next", () => ({
   getServerSession: jest.fn(),
@@ -317,7 +322,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isol
     );
     expect(noPermRes.status).toBe(403);
 
-    // Company-restricted SG Maker -> sees ONLY COMP_A-associated SG active client; NEVER COMP_B, unowned, inactive, or FM clients
+    // Company-restricted SG Maker -> existingClients MUST fail closed ([]) even though opp8 references sgCompAClientId!
     setSession(uatCreatorSg);
     const sgRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
@@ -326,11 +331,8 @@ describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isol
     expect(sgRes.status).toBe(200);
 
     const clientIds = (sgBody.existingClients as any[]).map((c) => c.id);
-    expect(clientIds).toContain(sgCompAClientId);
-    expect(clientIds).not.toContain(sgCompBClientId);
-    expect(clientIds).not.toContain(sgUnownedClientId);
-    expect(clientIds).not.toContain(sgInactiveClientId);
-    expect(clientIds).not.toContain(fmCompAClientId);
+    expect(clientIds).toEqual([]);
+    expect(sgBody.existingClientsRestrictedReason).toMatch(/ManpowerClient\.companyId/i);
 
     // Verified Prospects: ONLY CLEARED in COMP_A SG; PENDING and MATCH_FOUND excluded and counted
     const prospectIds = (sgBody.prospects as any[]).map((p) => p.id);
@@ -354,7 +356,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isol
     );
     expect(sgAskCompBRes.status).toBe(403);
 
-    // ADMIN (cross-company) sees all active SG clients including unowned & COMP_B
+    // ADMIN (cross-company) sees all active SG clients including unowned & COMP_B, never inactive or FM
     setSession(adminUser);
     const adminSgRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
@@ -366,7 +368,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isol
     expect(adminClientIds).not.toContain(sgInactiveClientId);
     expect(adminClientIds).not.toContain(fmCompAClientId);
 
-    // FM user requesting FM -> sees ONLY COMP_A FM client & FM CLEARED prospect; SG blocked (403)
+    // FM restricted user -> existingClients fails closed ([]), sees FM CLEARED prospect, SG blocked (403)
     setSession(fmUser);
     const fmAskSgRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
@@ -378,10 +380,140 @@ describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isol
     );
     const fmBody = await fmRes.json();
     expect(fmRes.status).toBe(200);
-    expect((fmBody.existingClients as any[]).map((c) => c.id)).toContain(fmCompAClientId);
-    expect((fmBody.existingClients as any[]).map((c) => c.id)).not.toContain(sgCompAClientId);
+    expect(fmBody.existingClients).toEqual([]);
     expect((fmBody.prospects as any[]).map((p) => p.id)).toContain(fmProspectId);
     expect((fmBody.prospects as any[]).map((p) => p.id)).not.toContain(sgClearedProspectId);
+  });
+
+  test("2b. All 4 Endpoints Fail-Closed Parity: restricted user cannot bypass dropdown via direct POST, PATCH, or Proposal Issue with existingClientId (zero client-name disclosure)", async () => {
+    // 1. Direct POST with existingClientId by restricted user -> 403, no client name leaked
+    setSession(uatCreatorSg);
+    const postBypassRes = await postOpportunity(
+      new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: `Bypass Attempt ${RUN_ID}`,
+          operationType: "SECURITY_GUARDING",
+          existingClientId: sgCompAClientId,
+        }),
+      })
+    );
+    const postBypassBody = await postBypassRes.json();
+    expect(postBypassRes.status).toBe(403);
+    expect(postBypassBody.error).not.toContain(`SG CompA Client ${RUN_ID}`);
+
+    // 2. Direct PATCH with existingClientId by restricted user -> 403, no client name leaked
+    const patchBypassRes = await patchOpportunity(
+      new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: opp9Id, existingClientId: sgCompAClientId }),
+      })
+    );
+    const patchBypassBody = await patchBypassRes.json();
+    expect(patchBypassRes.status).toBe(403);
+    expect(patchBypassBody.error).not.toContain(`SG CompA Client ${RUN_ID}`);
+
+    // 3. External Proposal Issue on opp8 (which has existingClientId) by restricted user -> 403, no client name leaked
+    const tempSurvey = await prisma.preContractSurvey.create({
+      data: { caseId: opp8Id, lifecycle: "COMPLETED" },
+    });
+    const tempEst = await prisma.preContractCostEstimate.create({
+      data: {
+        caseId: opp8Id,
+        surveyId: tempSurvey.id,
+        companyId: COMP_A,
+        operationType: "SECURITY_GUARDING",
+        currentVersionNumber: 1,
+        status: "APPROVED",
+        createdBy: uatCreatorSg.id,
+        versions: {
+          create: {
+            versionNumber: 1,
+            status: "APPROVED",
+            totalDirectCost: new Decimal(8000),
+            totalIndirectCost: new Decimal(0),
+            totalCost: new Decimal(8000),
+            sellingPrice: new Decimal(10000),
+            pricingBasis: "MARGIN",
+            targetMarginPercentage: new Decimal(20),
+            createdBy: uatCreatorSg.id,
+          },
+        },
+      },
+      include: { versions: true },
+    });
+    const tempProp = await prisma.preContractProposal.create({
+      data: {
+        caseId: opp8Id,
+        companyId: COMP_A,
+        operationType: "SECURITY_GUARDING",
+        proposalCode: `P11-${RUN_ID.slice(-6)}`,
+        status: "APPROVED_INTERNAL",
+        currentVersionNumber: 1,
+        createdBy: uatCreatorSg.id,
+        versions: {
+          create: {
+            versionNumber: 1,
+            title: "Existing Client Issue Test",
+            status: "APPROVED_INTERNAL",
+            costEstimateId: tempEst.id,
+            costEstimateVersionId: tempEst.versions[0].id,
+            sellingPrice: new Decimal(10000),
+            currency: "QAR",
+            createdBy: uatCreatorSg.id,
+          },
+        },
+      },
+    });
+
+    try {
+      setSession({
+        ...uatCreatorSg,
+        permissions: [...uatCreatorSg.permissions, "precontract.proposal.issue"],
+      });
+      const issueBypassRes = await postProposalIssue(
+        new NextRequest(`http://localhost:3100/api/v1/commercial/proposals/${tempProp.id}/issue`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ recipientEmail: "client@example.com" }),
+        }),
+        { params: { id: tempProp.id } }
+      );
+      const issueBypassBody = await issueBypassRes.json();
+      expect(issueBypassRes.status).toBe(403);
+      expect(issueBypassBody.error).not.toContain(`SG CompA Client ${RUN_ID}`);
+
+      // Cross-company ADMIN CAN link an authorized active SG existingClientId via PATCH (and FM existingClientId is still blocked 403!)
+      setSession(adminUser);
+      const adminFmRes = await patchOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: opp9Id, existingClientId: fmCompAClientId }),
+        })
+      );
+      expect(adminFmRes.status).toBe(403);
+
+      const adminOkRes = await patchOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: opp9Id, existingClientId: sgCompAClientId }),
+        })
+      );
+      expect(adminOkRes.status).toBe(200);
+
+      // Reset opp9Id back to unlinked for subsequent prospect tests
+      await prisma.preContractCase.update({ where: { id: opp9Id }, data: { existingClientId: null } });
+    } finally {
+      await prisma.preContractProposalVersion.deleteMany({ where: { proposalId: tempProp.id } });
+      await prisma.preContractProposal.deleteMany({ where: { id: tempProp.id } });
+      await prisma.preContractCostEstimateVersion.deleteMany({ where: { estimateId: tempEst.id } });
+      await prisma.preContractCostEstimate.deleteMany({ where: { id: tempEst.id } });
+      await prisma.preContractSurvey.deleteMany({ where: { id: tempSurvey.id } });
+    }
   });
 
   test("3. Check 2 Prospect Link Guard: rejects PENDING, MATCH_FOUND, inactive, and FM-scope prospects; allows CLEARED SG prospect with audit log", async () => {

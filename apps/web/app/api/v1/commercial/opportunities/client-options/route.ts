@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { checkApiAuth } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
+import {
+  canAccessExistingClientMaster,
+  EXISTING_CLIENT_OWNERSHIP_RESTRICTED_REASON,
+} from "@/lib/commercial-client-resolution";
 
 /**
  * Narrowly scoped, read-only Commercial Client Options endpoint for Direct Intake
@@ -116,11 +120,13 @@ export async function GET(request: Request) {
   }
 
   try {
-    // 1. Existing Clients: fail closed for company-restricted users because ManpowerClient has no companyId column
+    // 1. Existing Clients: strictly fail closed for company-restricted users.
+    // ManpowerClient has no companyId column; legacy PreContractCase/Prospect references
+    // are NOT a trustworthy ownership basis and are NEVER used to grant access.
     let existingClients: Array<{ id: string; code: string; name: string; operationType: string; isActive: boolean }> = [];
     let existingClientsRestrictedReason: string | null = null;
 
-    if (canCrossCompany) {
+    if (canAccessExistingClientMaster(user)) {
       existingClients = await prisma.manpowerClient.findMany({
         where: {
           operationType: rawOpType,
@@ -135,73 +141,9 @@ export async function GET(request: Request) {
         },
         orderBy: { name: "asc" },
       });
-    } else if (authorizedCompanyIds && authorizedCompanyIds.length > 0) {
-      // Only expose ManpowerClients already authoritatively associated with the user's company
-      // (and exclude any client associated with a different company)
-      const [ownCases, ownMatchedProspects, otherCompanyCases] = await Promise.all([
-        prisma.preContractCase.findMany({
-          where: {
-            companyId: { in: authorizedCompanyIds },
-            operationType: rawOpType,
-            existingClientId: { not: null },
-          },
-          select: { existingClientId: true },
-        }),
-        prisma.preContractProspectClient.findMany({
-          where: {
-            companyId: { in: authorizedCompanyIds },
-            matchedClientMasterId: { not: null },
-            OR: [{ operationType: rawOpType }, { operationType: null }],
-          },
-          select: { matchedClientMasterId: true },
-        }),
-        prisma.preContractCase.findMany({
-          where: {
-            companyId: { notIn: authorizedCompanyIds, not: null },
-            existingClientId: { not: null },
-          },
-          select: { existingClientId: true },
-        }),
-      ]);
-
-      const otherCompanyClientIds = new Set(
-        otherCompanyCases
-          .map((c) => c.existingClientId)
-          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      );
-
-      const permittedClientIds = Array.from(
-        new Set([
-          ...ownCases.map((c) => c.existingClientId),
-          ...ownMatchedProspects.map((p) => p.matchedClientMasterId),
-        ])
-      ).filter(
-        (id): id is string =>
-          typeof id === "string" && id.trim().length > 0 && !otherCompanyClientIds.has(id)
-      );
-
-      if (permittedClientIds.length > 0) {
-        existingClients = await prisma.manpowerClient.findMany({
-          where: {
-            id: { in: permittedClientIds },
-            operationType: rawOpType,
-            isActive: true,
-          },
-          select: {
-            id: true,
-            code: true,
-            name: true,
-            operationType: true,
-            isActive: true,
-          },
-          orderBy: { name: "asc" },
-        });
-      }
-
-      if (existingClients.length === 0) {
-        existingClientsRestrictedReason =
-          "Existing Client Master records do not yet carry direct company ownership; no active clients are currently mapped to your company in this scope. Select a Verified Prospect or contact an Administrator for Client Master association.";
-      }
+    } else {
+      existingClients = [];
+      existingClientsRestrictedReason = EXISTING_CLIENT_OWNERSHIP_RESTRICTED_REASON;
     }
 
     // 2. Verified Prospects: strictly require isActive = true AND duplicateCheckStatus === "CLEARED"

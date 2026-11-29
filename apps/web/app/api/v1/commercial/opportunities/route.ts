@@ -3,7 +3,11 @@ import { prisma } from "@ahh-wfm/database";
 import { checkApiAuth } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import { findActiveProposalsByCostingVersionIds } from "@/lib/precontract-proposal";
-import { enrichCasesWithClientInfo, enrichCaseWithClientInfo } from "@/lib/commercial-client-resolution";
+import {
+  authorizeExistingClientAccess,
+  enrichCasesWithClientInfo,
+  enrichCaseWithClientInfo
+} from "@/lib/commercial-client-resolution";
 
 export async function GET(request: Request) {
   const auth = await checkApiAuth();
@@ -366,21 +370,13 @@ export async function POST(request: Request) {
     }
 
     if (cleanExistingClientId) {
-      const client = await prisma.manpowerClient.findUnique({
-        where: { id: cleanExistingClientId },
-        select: { id: true, name: true, operationType: true, isActive: true }
+      const clientAuth = await authorizeExistingClientAccess({
+        user,
+        existingClientId: cleanExistingClientId,
+        expectedOperationType: effectiveOpType,
       });
-      if (!client) {
-        return NextResponse.json({ error: "Selected Client Master does not exist." }, { status: 400 });
-      }
-      if (!client.isActive) {
-        return NextResponse.json({ error: `Client Master '${client.name}' is inactive.` }, { status: 400 });
-      }
-      if (client.operationType !== effectiveOpType) {
-        return NextResponse.json(
-          { error: `Forbidden: Client Master '${client.name}' belongs to ${client.operationType}, expected ${effectiveOpType}.` },
-          { status: 403 }
-        );
+      if (!clientAuth.ok) {
+        return NextResponse.json({ error: clientAuth.error }, { status: clientAuth.status });
       }
     }
 
@@ -529,21 +525,13 @@ export async function PATCH(request: Request) {
     }
 
     if (existingClientId !== undefined && nextExistingClientId) {
-      const client = await prisma.manpowerClient.findUnique({
-        where: { id: nextExistingClientId },
-        select: { id: true, name: true, operationType: true, isActive: true }
+      const clientAuth = await authorizeExistingClientAccess({
+        user,
+        existingClientId: nextExistingClientId,
+        expectedOperationType: existing.operationType,
       });
-      if (!client) {
-        return NextResponse.json({ error: "Selected Client Master does not exist." }, { status: 400 });
-      }
-      if (!client.isActive) {
-        return NextResponse.json({ error: `Client Master '${client.name}' is inactive.` }, { status: 400 });
-      }
-      if (client.operationType !== existing.operationType) {
-        return NextResponse.json(
-          { error: `Forbidden: Client Master '${client.name}' belongs to ${client.operationType}, expected ${existing.operationType}.` },
-          { status: 403 }
-        );
+      if (!clientAuth.ok) {
+        return NextResponse.json({ error: clientAuth.error }, { status: clientAuth.status });
       }
     }
 

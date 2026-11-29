@@ -1,7 +1,84 @@
 import { prisma } from "@ahh-wfm/database";
+import { hasPermission, isAdminUser } from "./permissions";
 export { normalizeClientListResponse } from "./client-list-normalizer";
 
 export const UNLINKED_CLIENT_LABEL = "Client not linked";
+
+export const EXISTING_CLIENT_OWNERSHIP_RESTRICTED_REASON =
+  "Existing Client Master records do not yet carry authoritative company ownership (ManpowerClient.companyId is not modeled). Direct Existing Client Master selection and linking are restricted to cross-company authorized administrators until company ownership is formally migrated. Use a Verified (CLEARED) Prospect in your company scope.";
+
+/**
+ * Authoritative shared check for whether a user may read, select, link, or externally issue
+ * against a ManpowerClient (Existing Client Master) record.
+ *
+ * Security rule (fail closed):
+ * - ManpowerClient has no companyId column; legacy references in PreContractCase or
+ *   PreContractProspectClient are NOT trustworthy company-ownership proofs.
+ * - Therefore, only cross-company authorized users (ADMIN, SUPER_ADMIN,
+ *   manpower.admin.full_access, commercial.commandCenter.crossCompany) are authorized
+ *   for Existing Client Master access until direct company ownership is modeled.
+ */
+export function canAccessExistingClientMaster(user: any): boolean {
+  return (
+    isAdminUser(user) ||
+    hasPermission(user, "manpower.admin.full_access") ||
+    hasPermission(user, "commercial.commandCenter.crossCompany")
+  );
+}
+
+/**
+ * Shared fail-closed validator used identically by:
+ * - POST /api/v1/commercial/opportunities
+ * - PATCH /api/v1/commercial/opportunities
+ * - POST /api/v1/commercial/proposals/[id]/issue
+ *
+ * Never discloses unauthorized client names or metadata in error messages.
+ */
+export async function authorizeExistingClientAccess(params: {
+  user: any;
+  existingClientId: string;
+  expectedOperationType?: string | null;
+}): Promise<
+  | { ok: true; client: { id: string; name: string; operationType: string; isActive: boolean } }
+  | { ok: false; status: number; error: string }
+> {
+  const { user, existingClientId, expectedOperationType } = params;
+
+  // 1. Fail closed BEFORE querying client details so restricted users never learn client existence/names
+  if (!canAccessExistingClientMaster(user)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Forbidden: ${EXISTING_CLIENT_OWNERSHIP_RESTRICTED_REASON}`,
+    };
+  }
+
+  const cleanId = existingClientId.trim();
+  if (!cleanId) {
+    return { ok: false, status: 400, error: "Invalid Existing Client Master identifier." };
+  }
+
+  const client = await prisma.manpowerClient.findUnique({
+    where: { id: cleanId },
+    select: { id: true, name: true, operationType: true, isActive: true },
+  });
+
+  if (!client) {
+    return { ok: false, status: 400, error: "Selected Existing Client Master is not available." };
+  }
+  if (!client.isActive) {
+    return { ok: false, status: 400, error: "Selected Existing Client Master is inactive." };
+  }
+  if (expectedOperationType && client.operationType !== expectedOperationType) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Forbidden: Selected Existing Client Master does not match the opportunity operational scope.",
+    };
+  }
+
+  return { ok: true, client };
+}
 
 export interface ResolvedCommercialClient {
   id: string | null;

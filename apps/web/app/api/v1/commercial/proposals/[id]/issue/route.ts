@@ -4,6 +4,7 @@ import { checkApiAuth } from "../../../../../../../lib/api-guards";
 import { toClientSafeProposalDTO } from "../../../../../../../lib/precontract-proposal";
 import { assessCostingValidation, formatCostingValidationBlockError } from "../../../../../../../lib/precontract-costing";
 import { isAllowlistedUatCostingRecord, UAT_UNVALIDATED_COSTING_BANNER } from "../../../../../../../lib/uat-costing-exception";
+import { authorizeExistingClientAccess } from "../../../../../../../lib/commercial-client-resolution";
 
 export async function POST(
   req: NextRequest,
@@ -80,17 +81,15 @@ export async function POST(
     ) {
       hasVerifiedClient = true;
     } else if (linkedExistingClientId) {
-      const existingClient = await prisma.manpowerClient.findUnique({
-        where: { id: linkedExistingClientId },
-        select: { id: true, isActive: true, operationType: true }
+      const clientAuth = await authorizeExistingClientAccess({
+        user,
+        existingClientId: linkedExistingClientId,
+        expectedOperationType: proposal.case?.operationType,
       });
-      if (
-        existingClient &&
-        existingClient.isActive &&
-        (!proposal.case?.operationType || existingClient.operationType === proposal.case.operationType)
-      ) {
-        hasVerifiedClient = true;
+      if (!clientAuth.ok) {
+        return NextResponse.json({ error: clientAuth.error }, { status: clientAuth.status });
       }
+      hasVerifiedClient = true;
     }
 
     if (!hasVerifiedClient) {

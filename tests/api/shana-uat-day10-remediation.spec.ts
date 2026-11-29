@@ -556,7 +556,7 @@ describe("Shana UAT Run 3 Day 10 Remediation — Priority 1 (Approval Center Out
     expect(issueRes.status).toBe(400);
     expect(issueBody.error).toMatch(/Client Verification Guard/i);
 
-    // Random non-existent existingClientId must STILL fail Client Verification Guard (400)
+    // Random non-existent existingClientId must fail closed (403 for restricted user, 400 for cross-company admin)
     await prisma.preContractCase.update({
       where: { id: directCaseId },
       data: { existingClientId: "RANDOM-NONEXISTENT-CLIENT-ID" },
@@ -569,7 +569,7 @@ describe("Shana UAT Run 3 Day 10 Remediation — Priority 1 (Approval Center Out
       }),
       { params: { id: directProposalId } }
     );
-    expect(fakeIdIssueRes.status).toBe(400);
+    expect([400, 403]).toContain(fakeIdIssueRes.status);
     await prisma.preContractCase.update({
       where: { id: directCaseId },
       data: { existingClientId: null },
@@ -603,7 +603,21 @@ describe("Shana UAT Run 3 Day 10 Remediation — Priority 1 (Approval Center Out
     );
     expect(fmClientRes.status).toBe(403);
 
-    // 5. Link Existing SG Client Master via PATCH -> audit logged, preserved links, reflected in Opportunity, Costing & Proposal
+    // 5. Restricted Maker cannot directly link Existing Client Master (403 fail-closed); cross-company Admin CAN -> audit logged & reflected across Costing & Proposal
+    const restrictedExistingRes = await patchOpportunity(
+      new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: directCaseId, existingClientId: sgExistingClientId }),
+      })
+    );
+    expect(restrictedExistingRes.status).toBe(403);
+
+    setSession({
+      ...sgUser,
+      role: "ADMIN",
+      permissions: [...sgUser.permissions, "manpower.admin.full_access"],
+    });
     const linkRes = await patchOpportunity(
       new Request("http://localhost:3100/api/v1/commercial/opportunities", {
         method: "PATCH",
@@ -615,6 +629,7 @@ describe("Shana UAT Run 3 Day 10 Remediation — Priority 1 (Approval Center Out
     expect(linkRes.status).toBe(200);
     expect(linkBody.case.clientDisplayName).toBe(`Existing SG Client ${RUN_ID}`);
     expect(linkBody.case.resolvedClient.type).toBe("EXISTING");
+    setSession(sgUser);
 
     // Audit log recorded
     const auditLogs = await prisma.userActivityLog.findMany({
