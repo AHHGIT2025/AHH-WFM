@@ -48,7 +48,13 @@ export default function CommercialActivityFeedPanel({
   const [direction, setDirection] = useState<string>("OUTBOUND");
   const [phoneNumber, setPhoneNumber] = useState<string>("");
   const [meetingLocation, setMeetingLocation] = useState<string>("");
+  const [externalProvider, setExternalProvider] = useState<string>("");
+  const [externalItemId, setExternalItemId] = useState<string>("");
   const [externalWebLink, setExternalWebLink] = useState<string>("");
+  const [selectedCaseId, setSelectedCaseId] = useState<string>(preContractCaseId || "");
+  const [selectedClientId, setSelectedClientId] = useState<string>(prospectClientId || "");
+  const [opportunityOptions, setOpportunityOptions] = useState<Array<{ id: string; caseNumber?: string; title?: string }>>([]);
+  const [clientOptions, setClientOptions] = useState<Array<{ id: string; name: string }>>([]);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
   const fetchFeed = useCallback(async () => {
@@ -79,9 +85,43 @@ export default function CommercialActivityFeedPanel({
     fetchFeed();
   }, [fetchFeed]);
 
+  // Load company- and operation-scoped relationship options when modal opens without pre-bound IDs
+  useEffect(() => {
+    if (!showLogModal || (preContractCaseId && prospectClientId)) return;
+    const op = operationType && operationType !== "ALL" ? operationType : "SECURITY_GUARDING";
+    let cancelled = false;
+    (async () => {
+      try {
+        const [oppRes, optRes] = await Promise.all([
+          !preContractCaseId ? fetch(`/api/v1/commercial/opportunities?operationType=${encodeURIComponent(op)}`) : Promise.resolve(null),
+          !prospectClientId ? fetch(`/api/v1/commercial/opportunities/client-options?operationType=${encodeURIComponent(op)}`) : Promise.resolve(null),
+        ]);
+        if (!cancelled && oppRes && oppRes.ok) {
+          const oppJson = await oppRes.json();
+          const list = Array.isArray(oppJson) ? oppJson : (oppJson.cases || oppJson.opportunities || []);
+          setOpportunityOptions(list.slice(0, 100));
+        }
+        if (!cancelled && optRes && optRes.ok) {
+          const optJson = await optRes.json();
+          setClientOptions(optJson.existingClients || []);
+        }
+      } catch {
+        // Quiet fail; form still allows logging without optional links
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showLogModal, preContractCaseId, prospectClientId, operationType]);
+
   const handleLogActivity = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!subject.trim()) return;
+
+    const resolvedProvider =
+      externalProvider.trim() || (externalWebLink.trim() ? "OUTLOOK" : undefined);
+    const resolvedCaseId = preContractCaseId || selectedCaseId.trim() || undefined;
+    const resolvedClientId = prospectClientId || selectedClientId.trim() || undefined;
 
     setSubmitting(true);
     try {
@@ -96,9 +136,10 @@ export default function CommercialActivityFeedPanel({
           phoneNumber: logType === "CALL" ? phoneNumber : undefined,
           meetingLocation: logType === "MEETING" ? meetingLocation : undefined,
           externalWebLink: externalWebLink.trim() || undefined,
-          externalProvider: externalWebLink.trim() ? "OUTLOOK" : undefined,
-          prospectClientId,
-          preContractCaseId,
+          externalProvider: logType === "EMAIL" || resolvedProvider ? resolvedProvider : undefined,
+          externalItemId: logType === "EMAIL" && externalItemId.trim() ? externalItemId.trim() : undefined,
+          prospectClientId: resolvedClientId,
+          preContractCaseId: resolvedCaseId,
           contractId,
           addendumId,
           renewalCaseId,
@@ -113,6 +154,11 @@ export default function CommercialActivityFeedPanel({
 
       setSubject("");
       setNotes("");
+      setExternalProvider("");
+      setExternalItemId("");
+      setExternalWebLink("");
+      if (!preContractCaseId) setSelectedCaseId("");
+      if (!prospectClientId) setSelectedClientId("");
       setShowLogModal(false);
       fetchFeed();
     } catch (err: any) {
@@ -234,8 +280,21 @@ export default function CommercialActivityFeedPanel({
                   </p>
                 )}
 
-                <div className="flex items-center justify-between text-[11px] text-on-surface-variant pt-2 border-t border-border-subtle">
-                  <span>Logged by: <strong className="text-on-surface">{item.actorName}</strong></span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-on-surface-variant pt-2 border-t border-border-subtle">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>Logged by: <strong className="text-on-surface">{item.actorName}</strong></span>
+                    {item.metadata?.direction && (
+                      <Badge variant="neutral">{item.metadata.direction}</Badge>
+                    )}
+                    {item.metadata?.externalProvider && (
+                      <Badge variant="info">{item.metadata.externalProvider}</Badge>
+                    )}
+                    {item.metadata?.externalItemId && (
+                      <span className="font-mono text-[10px] text-on-surface-variant">
+                        Ref: {item.metadata.externalItemId}
+                      </span>
+                    )}
+                  </div>
                   {item.metadata?.externalWebLink && (
                     <a
                       href={item.metadata.externalWebLink}
@@ -276,7 +335,7 @@ export default function CommercialActivityFeedPanel({
                   onChange={(e) => setLogType(e.target.value)}
                   className="w-full rounded-lg border border-border-subtle bg-surface p-2 text-on-surface"
                 >
-                  <option value="NOTE font-bold">Note / Remark</option>
+                  <option value="NOTE">Note / Remark</option>
                   <option value="EMAIL">Email Communication</option>
                   <option value="CALL">Phone Call</option>
                   <option value="MEETING">Client Meeting</option>
@@ -293,27 +352,99 @@ export default function CommercialActivityFeedPanel({
                 />
               </div>
 
-              {logType === "CALL" && (
-                <div className="grid grid-cols-2 gap-3">
+              {(logType === "EMAIL" || logType === "CALL") && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-on-surface mb-1 font-bold">Direction</label>
                     <select
+                      aria-label="Activity Direction"
                       value={direction}
                       onChange={(e) => setDirection(e.target.value)}
                       className="w-full rounded-lg border border-border-subtle bg-surface p-2 text-on-surface"
                     >
-                      <option value="OUTBOUND font-bold">Outbound Call</option>
-                      <option value="INBOUND font-bold">Inbound Call</option>
+                      <option value="OUTBOUND">{logType === "EMAIL" ? "Outbound Email" : "Outbound Call"}</option>
+                      <option value="INBOUND">{logType === "EMAIL" ? "Inbound Email" : "Inbound Call"}</option>
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-on-surface mb-1 font-bold">Phone Number</label>
-                    <Input
-                      value={phoneNumber}
-                      onChange={(e: any) => setPhoneNumber(e.target.value)}
-                      placeholder="+974 4400 0000"
-                    />
-                  </div>
+                  {logType === "CALL" && (
+                    <div>
+                      <label className="block text-on-surface mb-1 font-bold">Phone Number</label>
+                      <Input
+                        value={phoneNumber}
+                        onChange={(e: any) => setPhoneNumber(e.target.value)}
+                        placeholder="+974 4400 0000"
+                      />
+                    </div>
+                  )}
+                  {logType === "EMAIL" && (
+                    <div>
+                      <label className="block text-on-surface mb-1 font-bold">External Provider</label>
+                      <select
+                        aria-label="External Provider"
+                        value={externalProvider}
+                        onChange={(e) => setExternalProvider(e.target.value)}
+                        className="w-full rounded-lg border border-border-subtle bg-surface p-2 text-on-surface"
+                      >
+                        <option value="">-- Select Provider (Optional) --</option>
+                        <option value="OUTLOOK">OUTLOOK (Manual Link)</option>
+                        <option value="TEAMS">TEAMS (Manual Link)</option>
+                        <option value="OTHER">OTHER</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {logType === "EMAIL" && (
+                <div>
+                  <label className="block text-on-surface mb-1 font-bold">External Item ID (Manual Reference)</label>
+                  <Input
+                    aria-label="External Item ID"
+                    value={externalItemId}
+                    onChange={(e: any) => setExternalItemId(e.target.value)}
+                    placeholder="e.g. AAMkAGI2... or manual email message ID"
+                  />
+                </div>
+              )}
+
+              {(logType === "EMAIL" || logType === "CALL") && (!preContractCaseId || !prospectClientId) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {!preContractCaseId && (
+                    <div>
+                      <label className="block text-on-surface mb-1 font-bold">Related Opportunity (Client Relationship)</label>
+                      <select
+                        aria-label="Related Opportunity"
+                        value={selectedCaseId}
+                        onChange={(e) => setSelectedCaseId(e.target.value)}
+                        className="w-full rounded-lg border border-border-subtle bg-surface p-2 text-on-surface"
+                      >
+                        <option value="">-- Optional Opportunity --</option>
+                        {opportunityOptions.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.caseNumber ? `${o.caseNumber} — ` : ""}{o.title || o.id}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {!prospectClientId && clientOptions.length > 0 && (
+                    <div>
+                      <label className="block text-on-surface mb-1 font-bold">Authorized Existing Client</label>
+                      <select
+                        aria-label="Authorized Existing Client"
+                        value={selectedClientId}
+                        onChange={(e) => setSelectedClientId(e.target.value)}
+                        className="w-full rounded-lg border border-border-subtle bg-surface p-2 text-on-surface"
+                      >
+                        <option value="">-- Optional Client --</option>
+                        {clientOptions.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
               )}
 

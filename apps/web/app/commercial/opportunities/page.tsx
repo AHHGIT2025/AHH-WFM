@@ -832,6 +832,11 @@ export default function OpportunitiesPage() {
               {linkClientMode === "EXISTING" && !clientOptionsLoading && existingClientsRestrictedReason && (
                 <div className="text-[11px] text-status-warning font-medium">{existingClientsRestrictedReason}</div>
               )}
+              {linkClientMode === "PROSPECT" && !clientOptionsLoading && eligibleProspects.length === 0 && (
+                <div className="text-[11px] text-on-surface-variant bg-surface-container border border-outline-variant/50 rounded-md px-2.5 py-2">
+                  Only active prospects assigned to your authorized company and operational scope with CRM duplicate verification status <strong>CLEARED</strong> can be linked here. Records that are PENDING, flagged as MATCH_FOUND, inactive, or missing company ownership are excluded.
+                </div>
+              )}
               {linkClientMode === "PROSPECT" && !clientOptionsLoading && eligibleProspects.length === 0 && pendingProspectCount > 0 && (
                 <div className="text-[11px] text-status-warning font-medium">
                   {pendingProspectCount} prospect(s) in your scope are still PENDING duplicate verification in CRM and cannot be linked as Verified Prospects until cleared.

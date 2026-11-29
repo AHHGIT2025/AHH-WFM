@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { checkApiAuth, checkRecordCompanyAccess, resolveCompanyScope } from "../../../../../lib/api-guards";
+import { authorizeExistingClientAccess } from "@/lib/commercial-client-resolution";
 
 export async function GET(req: NextRequest) {
   const { session, error } = await checkApiAuth(undefined, {
@@ -198,9 +199,15 @@ export async function POST(req: NextRequest) {
       if (!contract) return NextResponse.json({ error: "Referenced contract not found." }, { status: 404 });
       targetOperationType = contract.operationType;
     } else if (prospectClientId) {
-      const client = await prisma.manpowerClient.findUnique({ where: { id: prospectClientId } });
-      if (!client) return NextResponse.json({ error: "Referenced prospect client not found." }, { status: 404 });
-      targetOperationType = client.operationType;
+      const clientAuth = await authorizeExistingClientAccess({
+        user,
+        existingClientId: String(prospectClientId),
+        expectedOperationType: operationType || undefined,
+      });
+      if (!clientAuth.ok) {
+        return NextResponse.json({ error: clientAuth.error }, { status: clientAuth.status });
+      }
+      targetOperationType = clientAuth.client.operationType;
     } else if (preContractCaseId) {
       const pcase = await prisma.preContractCase.findUnique({ where: { id: preContractCaseId } });
       if (!pcase) return NextResponse.json({ error: "Referenced pre-contract case not found." }, { status: 404 });
