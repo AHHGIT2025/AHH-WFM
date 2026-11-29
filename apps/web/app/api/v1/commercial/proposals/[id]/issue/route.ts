@@ -73,7 +73,7 @@ export async function POST(
       linkedProspectId &&
       proposal.case?.prospectClient?.id === linkedProspectId &&
       proposal.case.prospectClient.isActive &&
-      proposal.case.prospectClient.duplicateCheckStatus !== "MATCH_FOUND" &&
+      proposal.case.prospectClient.duplicateCheckStatus === "CLEARED" &&
       (!proposal.case.prospectClient.operationType ||
         !proposal.case.operationType ||
         proposal.case.prospectClient.operationType === proposal.case.operationType)

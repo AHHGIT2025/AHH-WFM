@@ -336,15 +336,6 @@ export async function POST(request: Request) {
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
-      if (!prospect.isActive) {
-        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
-      }
-      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
-        return NextResponse.json(
-          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
-          { status: 400 }
-        );
-      }
       if (effectiveCompanyId && prospect.companyId && prospect.companyId !== effectiveCompanyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
@@ -355,6 +346,21 @@ export async function POST(request: Request) {
         return NextResponse.json(
           { error: `Forbidden: Prospect Client '${prospect.name}' belongs to ${prospect.operationType}, expected ${effectiveOpType}.` },
           { status: 403 }
+        );
+      }
+      if (!prospect.isActive) {
+        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
+      }
+      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
+        return NextResponse.json(
+          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
+          { status: 400 }
+        );
+      }
+      if (prospect.duplicateCheckStatus !== "CLEARED") {
+        return NextResponse.json(
+          { error: `Prospect Verification Required: Prospect '${prospect.name}' is in ${prospect.duplicateCheckStatus || "PENDING"} status. Complete duplicate clearance in CRM (CLEARED) before linking as a Verified Prospect.` },
+          { status: 400 }
         );
       }
     }
@@ -493,15 +499,6 @@ export async function PATCH(request: Request) {
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
-      if (!prospect.isActive) {
-        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
-      }
-      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
-        return NextResponse.json(
-          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
-          { status: 400 }
-        );
-      }
       if (existing.companyId && prospect.companyId && prospect.companyId !== existing.companyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
@@ -512,6 +509,21 @@ export async function PATCH(request: Request) {
         return NextResponse.json(
           { error: `Forbidden: Prospect Client '${prospect.name}' belongs to ${prospect.operationType}, expected ${existing.operationType}.` },
           { status: 403 }
+        );
+      }
+      if (!prospect.isActive) {
+        return NextResponse.json({ error: `Prospect Client '${prospect.name}' is inactive.` }, { status: 400 });
+      }
+      if (prospect.duplicateCheckStatus === "MATCH_FOUND") {
+        return NextResponse.json(
+          { error: `Duplicate Conflict: Prospect '${prospect.name}' matched an existing Client Master (MATCH_FOUND). Link the existing Client Master instead.` },
+          { status: 400 }
+        );
+      }
+      if (prospect.duplicateCheckStatus !== "CLEARED") {
+        return NextResponse.json(
+          { error: `Prospect Verification Required: Prospect '${prospect.name}' is in ${prospect.duplicateCheckStatus || "PENDING"} status. Complete duplicate clearance in CRM (CLEARED) before linking as a Verified Prospect.` },
+          { status: 400 }
         );
       }
     }

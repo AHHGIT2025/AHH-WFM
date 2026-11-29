@@ -61,7 +61,9 @@ export default function OpportunitiesPage() {
   const [linkProspectId, setLinkProspectId] = useState<string>("");
   const [linkExistingClientId, setLinkExistingClientId] = useState<string>("");
   const [existingClients, setExistingClients] = useState<Array<{ id: string; name: string; operationType?: string; isActive?: boolean }>>([]);
+  const [existingClientsRestrictedReason, setExistingClientsRestrictedReason] = useState<string | null>(null);
   const [eligibleProspects, setEligibleProspects] = useState<Array<{ id: string; name: string; duplicateCheckStatus?: string }>>([]);
+  const [pendingProspectCount, setPendingProspectCount] = useState<number>(0);
   const [clientOptionsLoading, setClientOptionsLoading] = useState<boolean>(false);
   const [clientOptionsError, setClientOptionsError] = useState<string | null>(null);
   const [linkingClient, setLinkingClient] = useState<boolean>(false);
@@ -151,12 +153,18 @@ export default function OpportunitiesPage() {
       .then((json) => {
         const clientsList = normalizeClientListResponse<any>(json);
         setExistingClients(clientsList.filter((c: any) => c && c.isActive !== false));
+        setExistingClientsRestrictedReason(
+          typeof json?.existingClientsRestrictedReason === "string" ? json.existingClientsRestrictedReason : null
+        );
         const prospectsList = Array.isArray(json?.prospects) ? json.prospects : [];
         setEligibleProspects(prospectsList);
+        setPendingProspectCount(typeof json?.pendingProspectCount === "number" ? json.pendingProspectCount : 0);
       })
       .catch((err: any) => {
         setExistingClients([]);
+        setExistingClientsRestrictedReason(null);
         setEligibleProspects([]);
+        setPendingProspectCount(0);
         setClientOptionsError(err.message || "Failed to load client options.");
       })
       .finally(() => {
@@ -783,7 +791,7 @@ export default function OpportunitiesPage() {
                     </option>
                     {eligibleProspects.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name}{p.duplicateCheckStatus === "CLEARED" ? " (Verified)" : " (Pending Review)"}
+                        {p.name} (Verified)
                       </option>
                     ))}
                   </select>
@@ -821,6 +829,14 @@ export default function OpportunitiesPage() {
                 </Button>
               </div>
 
+              {linkClientMode === "EXISTING" && !clientOptionsLoading && existingClientsRestrictedReason && (
+                <div className="text-[11px] text-status-warning font-medium">{existingClientsRestrictedReason}</div>
+              )}
+              {linkClientMode === "PROSPECT" && !clientOptionsLoading && eligibleProspects.length === 0 && pendingProspectCount > 0 && (
+                <div className="text-[11px] text-status-warning font-medium">
+                  {pendingProspectCount} prospect(s) in your scope are still PENDING duplicate verification in CRM and cannot be linked as Verified Prospects until cleared.
+                </div>
+              )}
               {clientOptionsError && (
                 <div className="text-[11px] text-status-error font-medium">{clientOptionsError}</div>
               )}

@@ -159,7 +159,7 @@ describe("Shana UAT Run 3 Day 10 Remediation — Priority 1 (Approval Center Out
     });
 
     const pSg = await prisma.preContractProspectClient.create({
-      data: { name: `Verified SG Prospect ${RUN_ID}`, companyId: COMP_SG },
+      data: { name: `Verified SG Prospect ${RUN_ID}`, companyId: COMP_SG, operationType: "SECURITY_GUARDING", duplicateCheckStatus: "CLEARED", isActive: true },
     });
     sgProspectId = pSg.id;
 

@@ -12,7 +12,7 @@ jest.mock("next-auth/next", () => ({
   getServerSession: jest.fn(),
 }));
 
-describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect Eligibility, P3 OPP8/OPP9 Visibility", () => {
+describe("Shana UAT Run 3 Day 11 Remediation — Fail-Closed Client Company Isolation, Verified Prospect Enforcement & OPP8/OPP9 Visibility", () => {
   const RUN_ID = `DAY11-${Date.now()}`;
   const COMP_A = `COMP-${RUN_ID}-A`;
   const COMP_B = `COMP-${RUN_ID}-B`;
@@ -68,10 +68,14 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     operationAccess: { allowedSecurityGuarding: true, allowedFacilityManagement: false },
   };
 
-  let sgActiveClientId = "";
+  let sgCompAClientId = "";
+  let sgCompBClientId = "";
+  let sgUnownedClientId = "";
   let sgInactiveClientId = "";
-  let fmActiveClientId = "";
+  let fmCompAClientId = "";
+
   let sgClearedProspectId = "";
+  let sgPendingProspectId = "";
   let sgMatchFoundProspectId = "";
   let sgInactiveProspectId = "";
   let fmProspectId = "";
@@ -79,6 +83,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
 
   let opp8Id = "";
   let opp9Id = "";
+  let fmCompAOppId = "";
   let otherCompOppId = "";
   let nullCompOppId = "";
 
@@ -119,20 +124,30 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
       skipDuplicates: true,
     });
 
-    const cSgActive = await prisma.manpowerClient.create({
-      data: { code: `D11-SGA-${RUN_ID.slice(-5)}`, name: `SG Active Client ${RUN_ID}`, operationType: "SECURITY_GUARDING", isActive: true },
+    const cSgA = await prisma.manpowerClient.create({
+      data: { code: `D11-SGA-${RUN_ID.slice(-5)}`, name: `SG CompA Client ${RUN_ID}`, operationType: "SECURITY_GUARDING", isActive: true },
     });
-    sgActiveClientId = cSgActive.id;
+    sgCompAClientId = cSgA.id;
+
+    const cSgB = await prisma.manpowerClient.create({
+      data: { code: `D11-SGB-${RUN_ID.slice(-5)}`, name: `SG CompB Client ${RUN_ID}`, operationType: "SECURITY_GUARDING", isActive: true },
+    });
+    sgCompBClientId = cSgB.id;
+
+    const cSgUnowned = await prisma.manpowerClient.create({
+      data: { code: `D11-SGU-${RUN_ID.slice(-5)}`, name: `SG Unowned Client ${RUN_ID}`, operationType: "SECURITY_GUARDING", isActive: true },
+    });
+    sgUnownedClientId = cSgUnowned.id;
 
     const cSgInactive = await prisma.manpowerClient.create({
       data: { code: `D11-SGI-${RUN_ID.slice(-5)}`, name: `SG Inactive Client ${RUN_ID}`, operationType: "SECURITY_GUARDING", isActive: false },
     });
     sgInactiveClientId = cSgInactive.id;
 
-    const cFmActive = await prisma.manpowerClient.create({
-      data: { code: `D11-FMA-${RUN_ID.slice(-5)}`, name: `FM Active Client ${RUN_ID}`, operationType: "FACILITY_MANAGEMENT", isActive: true },
+    const cFmA = await prisma.manpowerClient.create({
+      data: { code: `D11-FMA-${RUN_ID.slice(-5)}`, name: `FM CompA Client ${RUN_ID}`, operationType: "FACILITY_MANAGEMENT", isActive: true },
     });
-    fmActiveClientId = cFmActive.id;
+    fmCompAClientId = cFmA.id;
 
     const pSgCleared = await prisma.preContractProspectClient.create({
       data: {
@@ -144,6 +159,17 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
       },
     });
     sgClearedProspectId = pSgCleared.id;
+
+    const pSgPending = await prisma.preContractProspectClient.create({
+      data: {
+        name: `SG Pending Prospect ${RUN_ID}`,
+        companyId: COMP_A,
+        operationType: "SECURITY_GUARDING",
+        duplicateCheckStatus: "PENDING",
+        isActive: true,
+      },
+    });
+    sgPendingProspectId = pSgPending.id;
 
     const pSgMatch = await prisma.preContractProspectClient.create({
       data: {
@@ -189,12 +215,13 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     });
     otherCompProspectId = pOtherComp.id;
 
-    // Seed OPP8 (historical yesterday) and OPP9 (direct intake) in COMP_A SG, plus COMP_B and NULL-company records
+    // Seed OPP8 (COMP_A SG linked to sgCompAClientId), OPP9 (COMP_A SG unlinked), FM COMP_A opp, COMP_B opp, NULL-company opp
     const o8 = await prisma.preContractCase.create({
       data: {
         title: `UAT-SG-OPP8-${RUN_ID}`,
         companyId: COMP_A,
         operationType: "SECURITY_GUARDING",
+        existingClientId: sgCompAClientId,
         lifecycle: "COMPLETED",
         createdBy: uatCreatorSg.id,
       },
@@ -212,13 +239,26 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     });
     opp9Id = o9.id;
 
+    const oFmA = await prisma.preContractCase.create({
+      data: {
+        title: `FM-COMPA-OPP-${RUN_ID}`,
+        companyId: COMP_A,
+        operationType: "FACILITY_MANAGEMENT",
+        existingClientId: fmCompAClientId,
+        lifecycle: "DRAFT",
+        createdBy: fmUser.id,
+      },
+    });
+    fmCompAOppId = oFmA.id;
+
     const oOther = await prisma.preContractCase.create({
       data: {
         title: `OTHER-COMP-OPP-${RUN_ID}`,
         companyId: COMP_B,
         operationType: "SECURITY_GUARDING",
+        existingClientId: sgCompBClientId,
         lifecycle: "DRAFT",
-        createdBy: uatCreatorSg.id, // Same creator, different company -> MUST NOT leak!
+        createdBy: uatCreatorSg.id,
       },
     });
     otherCompOppId = oOther.id;
@@ -229,7 +269,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
         companyId: null,
         operationType: "SECURITY_GUARDING",
         lifecycle: "DRAFT",
-        createdBy: uatCreatorSg.id, // NULL company -> visible to ADMIN only, isolated from scoped users
+        createdBy: uatCreatorSg.id,
       },
     });
     nullCompOppId = oNull.id;
@@ -237,12 +277,25 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
 
   afterAll(async () => {
     await prisma.userActivityLog.deleteMany({ where: { entityId: { in: [opp8Id, opp9Id] } } });
-    await prisma.preContractCase.deleteMany({ where: { id: { in: [opp8Id, opp9Id, otherCompOppId, nullCompOppId] } } });
+    await prisma.preContractCase.deleteMany({
+      where: { id: { in: [opp8Id, opp9Id, fmCompAOppId, otherCompOppId, nullCompOppId] } },
+    });
     await prisma.preContractProspectClient.deleteMany({
-      where: { id: { in: [sgClearedProspectId, sgMatchFoundProspectId, sgInactiveProspectId, fmProspectId, otherCompProspectId] } },
+      where: {
+        id: {
+          in: [
+            sgClearedProspectId,
+            sgPendingProspectId,
+            sgMatchFoundProspectId,
+            sgInactiveProspectId,
+            fmProspectId,
+            otherCompProspectId,
+          ],
+        },
+      },
     });
     await prisma.manpowerClient.deleteMany({
-      where: { id: { in: [sgActiveClientId, sgInactiveClientId, fmActiveClientId] } },
+      where: { id: { in: [sgCompAClientId, sgCompBClientId, sgUnownedClientId, sgInactiveClientId, fmCompAClientId] } },
     });
     await prisma.company.deleteMany({ where: { id: { in: [COMP_A, COMP_B] } } });
   });
@@ -256,7 +309,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     expect(normalizeClientListResponse({ error: "Forbidden" })).toEqual([]);
   });
 
-  test("2. P1/P2 Client Options API: Commercial Maker without manpower perms loads scoped SG options; enforces SG/FM, company, active & non-MATCH_FOUND rules", async () => {
+  test("2. Check 1 & 2 Client Options API: fail-closed company isolation on Existing Clients, SG/FM separation, and CLEARED-only Verified Prospects", async () => {
     // Unauthorized user -> 403
     setSession(noPermUser);
     const noPermRes = await getClientOptions(
@@ -264,7 +317,7 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     );
     expect(noPermRes.status).toBe(403);
 
-    // SG Commercial Maker -> 200 with ONLY active SG clients & active non-MATCH_FOUND COMP_A SG prospects
+    // Company-restricted SG Maker -> sees ONLY COMP_A-associated SG active client; NEVER COMP_B, unowned, inactive, or FM clients
     setSession(uatCreatorSg);
     const sgRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
@@ -273,30 +326,47 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     expect(sgRes.status).toBe(200);
 
     const clientIds = (sgBody.existingClients as any[]).map((c) => c.id);
-    expect(clientIds).toContain(sgActiveClientId);
+    expect(clientIds).toContain(sgCompAClientId);
+    expect(clientIds).not.toContain(sgCompBClientId);
+    expect(clientIds).not.toContain(sgUnownedClientId);
     expect(clientIds).not.toContain(sgInactiveClientId);
-    expect(clientIds).not.toContain(fmActiveClientId);
+    expect(clientIds).not.toContain(fmCompAClientId);
 
+    // Verified Prospects: ONLY CLEARED in COMP_A SG; PENDING and MATCH_FOUND excluded and counted
     const prospectIds = (sgBody.prospects as any[]).map((p) => p.id);
     expect(prospectIds).toContain(sgClearedProspectId);
+    expect(prospectIds).not.toContain(sgPendingProspectId);
     expect(prospectIds).not.toContain(sgMatchFoundProspectId);
     expect(prospectIds).not.toContain(sgInactiveProspectId);
     expect(prospectIds).not.toContain(fmProspectId);
     expect(prospectIds).not.toContain(otherCompProspectId);
+    expect(sgBody.pendingProspectCount).toBeGreaterThanOrEqual(1);
+    expect(sgBody.duplicateMatchCount).toBeGreaterThanOrEqual(1);
 
-    // SG user requesting FM -> 403
+    // Cross-operation & cross-company blocked (403)
     const sgAskFmRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=FACILITY_MANAGEMENT")
     );
     expect(sgAskFmRes.status).toBe(403);
 
-    // SG user requesting COMP_B -> 403
     const sgAskCompBRes = await getClientOptions(
       new Request(`http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING&companyId=${COMP_B}`)
     );
     expect(sgAskCompBRes.status).toBe(403);
 
-    // FM user requesting FM -> 200 with ONLY FM clients & FM prospects; requesting SG -> 403
+    // ADMIN (cross-company) sees all active SG clients including unowned & COMP_B
+    setSession(adminUser);
+    const adminSgRes = await getClientOptions(
+      new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
+    );
+    const adminClientIds = ((await adminSgRes.json()).existingClients as any[]).map((c) => c.id);
+    expect(adminClientIds).toContain(sgCompAClientId);
+    expect(adminClientIds).toContain(sgCompBClientId);
+    expect(adminClientIds).toContain(sgUnownedClientId);
+    expect(adminClientIds).not.toContain(sgInactiveClientId);
+    expect(adminClientIds).not.toContain(fmCompAClientId);
+
+    // FM user requesting FM -> sees ONLY COMP_A FM client & FM CLEARED prospect; SG blocked (403)
     setSession(fmUser);
     const fmAskSgRes = await getClientOptions(
       new Request("http://localhost:3100/api/v1/commercial/opportunities/client-options?operationType=SECURITY_GUARDING")
@@ -308,23 +378,23 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     );
     const fmBody = await fmRes.json();
     expect(fmRes.status).toBe(200);
-    expect((fmBody.existingClients as any[]).map((c) => c.id)).toContain(fmActiveClientId);
-    expect((fmBody.existingClients as any[]).map((c) => c.id)).not.toContain(sgActiveClientId);
+    expect((fmBody.existingClients as any[]).map((c) => c.id)).toContain(fmCompAClientId);
+    expect((fmBody.existingClients as any[]).map((c) => c.id)).not.toContain(sgCompAClientId);
     expect((fmBody.prospects as any[]).map((p) => p.id)).toContain(fmProspectId);
     expect((fmBody.prospects as any[]).map((p) => p.id)).not.toContain(sgClearedProspectId);
   });
 
-  test("3. P2 Prospect Link Guard: rejects inactive, MATCH_FOUND, FM-scope, and cross-company prospects; allows valid SG prospect with audit log", async () => {
+  test("3. Check 2 Prospect Link Guard: rejects PENDING, MATCH_FOUND, inactive, and FM-scope prospects; allows CLEARED SG prospect with audit log", async () => {
     setSession(uatCreatorSg);
 
-    const inactiveRes = await patchOpportunity(
+    const pendingRes = await patchOpportunity(
       new Request("http://localhost:3100/api/v1/commercial/opportunities", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: opp9Id, prospectClientId: sgInactiveProspectId }),
+        body: JSON.stringify({ id: opp9Id, prospectClientId: sgPendingProspectId }),
       })
     );
-    expect(inactiveRes.status).toBe(400);
+    expect(pendingRes.status).toBe(400);
 
     const matchFoundRes = await patchOpportunity(
       new Request("http://localhost:3100/api/v1/commercial/opportunities", {
@@ -334,6 +404,15 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
       })
     );
     expect(matchFoundRes.status).toBe(400);
+
+    const inactiveRes = await patchOpportunity(
+      new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: opp9Id, prospectClientId: sgInactiveProspectId }),
+      })
+    );
+    expect(inactiveRes.status).toBe(400);
 
     const fmProspectRes = await patchOpportunity(
       new Request("http://localhost:3100/api/v1/commercial/opportunities", {
@@ -362,7 +441,6 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
   });
 
   test("4. P3 OPP8 & OPP9 Visibility: UAT Creator and UAT Approver see both OPP8 & OPP9 in authorized company/scope, while staying isolated from other/null company records", async () => {
-    // UAT Creator (COMP_A, SG) sees BOTH OPP8 and OPP9, NOT COMP_B or NULL-company
     setSession(uatCreatorSg);
     const creatorRes = await getOpportunities(new Request("http://localhost:3100/api/v1/commercial/opportunities"));
     const creatorIds = ((await creatorRes.json()).cases as any[]).map((c) => c.id);
@@ -371,7 +449,6 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     expect(creatorIds).not.toContain(otherCompOppId);
     expect(creatorIds).not.toContain(nullCompOppId);
 
-    // UAT Approver (COMP_A, SG) sees BOTH OPP8 and OPP9, NOT COMP_B or NULL-company
     setSession(uatApproverSg);
     const approverRes = await getOpportunities(new Request("http://localhost:3100/api/v1/commercial/opportunities"));
     const approverIds = ((await approverRes.json()).cases as any[]).map((c) => c.id);
@@ -380,7 +457,6 @@ describe("Shana UAT Run 3 Day 11 Remediation — P1 Client Options, P2 Prospect 
     expect(approverIds).not.toContain(otherCompOppId);
     expect(approverIds).not.toContain(nullCompOppId);
 
-    // ADMIN sees all 4 (including COMP_B and NULL-company legacy records)
     setSession(adminUser);
     const adminRes = await getOpportunities(new Request("http://localhost:3100/api/v1/commercial/opportunities"));
     const adminIds = ((await adminRes.json()).cases as any[]).map((c) => c.id);

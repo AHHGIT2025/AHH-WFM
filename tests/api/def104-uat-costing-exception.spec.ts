@@ -245,6 +245,9 @@ describe("DEF-104 Scoped UAT Costing Fallback Exception", () => {
       data: {
         name: "UAT Synthetic Prospect Client",
         companyId: COMP_SG,
+        operationType: "SECURITY_GUARDING",
+        duplicateCheckStatus: "CLEARED",
+        isActive: true,
       },
     });
     clientId = client.id;
