@@ -233,9 +233,10 @@ export async function POST(
       })
       .catch(() => {});
 
+    const { fileStorageKey: _redactedStorageKey, ...safeCreated } = created;
     return NextResponse.json(
       {
-        ...created,
+        ...safeCreated,
         documentNumber: canViewSensitiveIdentity(auth.user)
           ? created.documentNumber
           : maskCompliancePii(created.documentNumber),
