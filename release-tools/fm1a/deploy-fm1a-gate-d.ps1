@@ -10,6 +10,7 @@
     [string]$ExpectedComplianceStorageRoot = "D:\Apps\AHH-WFM\storage\compliance",
     [string]$BackupCertificationPath = "D:\Apps\AHH-WFM\backups\fm1a-backup-certification.json",
     [string]$SnapshotCertificationPath = "D:\Apps\AHH-WFM\backups\fm1a-uat-snapshot-certification.json",
+    [string]$MySqlDumpPath = "",
     [string]$Pm2ParserScript = ""
 )
 
@@ -403,11 +404,52 @@ function Wait-HttpStatusCode {
     throw "Health check failed for $Uri after $MaxAttempts attempts (expected=$ExpectedCode, lastCode=$lastCode, lastError=$lastError)"
 }
 
+function Resolve-MySqlDumpExecutable {
+    param([string]$ExplicitPath = "")
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $cand = Get-CanonicalPath -PathValue $ExplicitPath
+        if (-not (Test-Path $cand -PathType Leaf)) {
+            throw "Explicit -MySqlDumpPath does not exist: $cand"
+        }
+        $leaf = (Split-Path $cand -Leaf).ToLowerInvariant()
+        if ($leaf -ne "mysqldump.exe" -and $leaf -ne "mysqldump.cmd") {
+            throw "Explicit -MySqlDumpPath must point to mysqldump.exe: $cand"
+        }
+        $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+        & $cand --version 2>&1 | Out-Null
+        $verExit = $LASTEXITCODE
+        $ErrorActionPreference = $prev
+        if ($verExit -ne 0) { throw "Explicit -MySqlDumpPath failed --version check (exit=$verExit): $cand" }
+        return $cand
+    }
+
+    $fromPath = Get-Command mysqldump -ErrorAction SilentlyContinue
+    if ($fromPath) { return $fromPath.Source }
+
+    $searchPatterns = @(
+        "C:\Program Files\MySQL\MySQL Server *\bin\mysqldump.exe",
+        "C:\Program Files\MySQL\MySQL Shell *\bin\mysqldump.exe",
+        "C:\Program Files\MariaDB *\bin\mysqldump.exe",
+        "C:\xampp\mysql\bin\mysqldump.exe",
+        "D:\MySQL\*\bin\mysqldump.exe"
+    )
+    foreach ($pat in $searchPatterns) {
+        $found = Get-Item -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+        if ($found) {
+            $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+            & $found.FullName --version 2>&1 | Out-Null
+            $verExit = $LASTEXITCODE
+            $ErrorActionPreference = $prev
+            if ($verExit -eq 0) { return $found.FullName }
+        }
+    }
+    throw "mysqldump.exe not found in PATH or standard MySQL install directories. Locate mysqldump.exe (read-only) and pass -MySqlDumpPath '<full path>'. Pre-migration database backup cannot be bypassed."
+}
+
 function Invoke-MySqlBackupFromUrl {
-    param([string]$DatabaseUrl, [string]$OutputSqlPath, [string]$LogPath)
-    $mysqldumpCmd = Get-Command mysqldump -ErrorAction SilentlyContinue
-    if (-not $mysqldumpCmd) {
-        throw "mysqldump executable not found on PATH. Pre-migration database backup is mandatory."
+    param([string]$DatabaseUrl, [string]$OutputSqlPath, [string]$LogPath, [string]$MySqlDumpExe)
+    if ([string]::IsNullOrWhiteSpace($MySqlDumpExe) -or -not (Test-Path $MySqlDumpExe -PathType Leaf)) {
+        throw "Resolved mysqldump executable is invalid: $MySqlDumpExe"
     }
     $u = [System.Uri]$DatabaseUrl
     $userInfo = $u.UserInfo.Split(':', 2)
@@ -422,7 +464,7 @@ function Invoke-MySqlBackupFromUrl {
     try {
         $env:MYSQL_PWD = $dbPass
         $ErrorActionPreference = "Continue"
-        & $mysqldumpCmd.Source "--host=$dbHost" "--port=$dbPort" "--user=$dbUser" --single-transaction --routines --triggers --hex-blob "--result-file=$OutputSqlPath" $dbName 2> $LogPath
+        & $MySqlDumpExe "--host=$dbHost" "--port=$dbPort" "--user=$dbUser" --single-transaction --routines --triggers --hex-blob "--result-file=$OutputSqlPath" $dbName 2> $LogPath
         $dumpExit = $LASTEXITCODE
     } finally {
         $env:MYSQL_PWD = $prevMysqlPwd
@@ -447,11 +489,12 @@ if ($env:COMPUTERNAME -ine $ExpectedServerHostname) {
     throw "Hostname guard failed: current machine is '$env:COMPUTERNAME', expected '$ExpectedServerHostname'"
 }
 
-foreach ($toolName in @("git", "node", "npm", "pm2", "mysqldump", "robocopy", "icacls")) {
+foreach ($toolName in @("git", "node", "npm", "pm2", "robocopy", "icacls")) {
     if (-not (Get-Command $toolName -ErrorAction SilentlyContinue)) {
         throw "Required deployment tool missing from PATH: $toolName"
     }
 }
+$resolvedMySqlDump = Resolve-MySqlDumpExecutable -ExplicitPath $MySqlDumpPath
 if (-not (Test-Path $Pm2ParserScript)) {
     throw "Required PM2 parser helper missing: $Pm2ParserScript"
 }
@@ -573,6 +616,7 @@ try {
     Write-Host "  StagingRoot             : $canonStagingRoot (fresh=True)"
     Write-Host "  NEXTAUTH_SECRET         : CONFIGURED (>=32 chars via $($nextAuthCheck.source))"
     Write-Host "  DATABASE_URL            : CONFIGURED (via $($dbUrlCheck.source))"
+    Write-Host "  mysqldump Executable    : VERIFIED ($resolvedMySqlDump)"
     Write-Host "  COMPLIANCE_STORAGE_ROOT : VERIFIED ($actualStorageCanon via $($storageKeyCheck.source); ACL=PROTECTED; driveFreeGB=$freeGb)"
     if ($TestServerSnapshotMode) {
         $uncovCount = @($snapshotCert.uncoveredExternalDependencies).Count
@@ -651,7 +695,8 @@ try {
     $dbBackupInfo = Invoke-MySqlBackupFromUrl `
         -DatabaseUrl $dbUrlCheck.value `
         -OutputSqlPath (Join-Path $canonBackupRoot "db-pre-fm1a.sql") `
-        -LogPath (Join-Path $canonBackupRoot "mysqldump-stderr.log")
+        -LogPath (Join-Path $canonBackupRoot "mysqldump-stderr.log") `
+        -MySqlDumpExe $resolvedMySqlDump
 
     $manifest = [PSCustomObject]@{
         createdAt             = (Get-Date).ToString("o")
