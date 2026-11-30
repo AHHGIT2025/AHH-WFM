@@ -179,6 +179,26 @@ model Employee {
   reviewedAttendanceBatches       AttendanceImportBatch[]                @relation("AttendanceBatchReviewedBy")
   attendanceImportRows            AttendanceImportRow[]                  @relation("AttendanceRowEmployee")
   attendanceReconciliationCandidates AttendanceReconciliationCandidate[] @relation("EmployeeReconciliationCandidates")
+
+  // --- FM-1A Employee Compliance & Verification Additions ---
+  verificationStatus             EmployeeVerificationStatus? @default(REGISTERED)
+  verifiedAt                     DateTime?
+  verifiedById                   String?
+  verificationExpiresAt          DateTime?
+  verificationWorkflowInstanceId String?
+  verificationRemarks            String?                     @db.Text
+  experienceYears                Float?
+  dateOfBirth                    DateTime?                   @db.Date
+  nationalityCode                String?
+
+  complianceDocuments         EmployeeComplianceDocument[]  @relation("EmployeeComplianceDocs")
+  uploadedComplianceDocuments EmployeeComplianceDocument[]  @relation("ComplianceDocUploadedBy")
+  verifiedComplianceDocuments EmployeeComplianceDocument[]  @relation("ComplianceDocVerifiedBy")
+  verificationHistory         EmployeeVerificationHistory[] @relation("EmployeeVerifHistory")
+  actedVerificationHistory    EmployeeVerificationHistory[] @relation("EmployeeVerifHistoryActor")
+
+  @@index([verificationStatus], map: "idx_emp_verification_status")
+  @@index([companyId, operationType, verificationStatus], map: "idx_emp_comp_op_verif")
 }
 
 model Department {
@@ -1029,6 +1049,11 @@ model Company {
   CostFormulaDefinition      CostFormulaDefinition[]
   CostPackageMaster          CostPackageMaster[]
   secfacNumberSequences      SecfacNumberSequence[]
+  complianceEnforcementPolicies ComplianceEnforcementPolicy[]
+  complianceDocumentTypeMasters ComplianceDocumentTypeMaster[]
+  complianceRequirementRules    ComplianceRequirementRule[]
+  employeeComplianceDocuments   EmployeeComplianceDocument[]
+  employeeVerificationHistory   EmployeeVerificationHistory[]
 }
 
 
@@ -1329,6 +1354,7 @@ model ManpowerClient {
   secfacCheckpoints           SecfacCheckpoint[]
   secfacChecklistTemplates    SecfacChecklistTemplate[]
   secfacAssignments           SecfacAssignment[]
+  complianceRequirementRules  ComplianceRequirementRule[]
 }
 
 model ManpowerContract {
@@ -1362,6 +1388,7 @@ model ManpowerContract {
   documents            ManpowerClientDocument[]
   attendanceImportRows AttendanceImportRow[]      @relation("AttendanceRowContract")
   reconciliationCandidates AttendanceReconciliationCandidate[]
+  complianceRequirementRules ComplianceRequirementRule[]
 
   // CL-5 Provenance fields
   sourceClientResponseId  String?                    @unique
@@ -1583,6 +1610,7 @@ model ManpowerProject {
   rosterSlots              RosterRequirementSlot[]
   reconciliations          AttendanceRosterReconciliation[]
   reconciliationConfigs    ReconciliationGracePeriodConfig[]
+  complianceRequirementRules ComplianceRequirementRule[]
 }
 
 model ManpowerSite {
@@ -1632,6 +1660,7 @@ model ManpowerSite {
   reconciliationRuns        ManpowerReconciliationRun[]
   attendanceImportRows      AttendanceImportRow[]                  @relation("AttendanceRowSite")
   reconciliationCandidates  AttendanceReconciliationCandidate[]
+  complianceRequirementRules ComplianceRequirementRule[]
 }
 
 model SecuritySiteManpowerAllocation {
@@ -1714,6 +1743,7 @@ model ManpowerCategory {
   employees             Employee[]
   shiftRequirements     ManpowerShiftRequirement[]
   relieverPools         SecurityProjectRelieverPool[]
+  complianceRequirementRules ComplianceRequirementRule[]
 }
 
 model ManpowerShiftRequirement {
@@ -6182,4 +6212,210 @@ model AttendanceApprovedSnapshotRow {
   @@index([reconciliationBatchId, approvalVersion], map: "attendance_approved_snapshot_rows_batch_ver_idx")
   @@index([reconciliationDecisionId], map: "attendance_approved_snapshot_rows_decision_idx")
   @@map("attendance_approved_snapshot_rows")
+}
+
+// ============================================================================
+// FM-1A: EMPLOYEE COMPLIANCE & VERIFICATION FOUNDATION (STAGE 1 - OBSERVE)
+// ============================================================================
+
+enum EmployeeVerificationStatus {
+  REGISTERED
+  PENDING_VERIFICATION
+  UNDER_REVIEW
+  VERIFIED
+  REJECTED
+  EXPIRED
+  REQUIRES_REVERIFICATION
+}
+
+enum ComplianceEnforcementStage {
+  OBSERVE
+  PILOT
+  ENFORCE
+}
+
+enum ComplianceRuleScopeType {
+  GLOBAL
+  OPERATION_TYPE
+  SECTOR
+  CATEGORY
+  CLIENT
+  CONTRACT
+  PROJECT
+  SITE
+}
+
+enum ComplianceDocumentStatus {
+  PENDING_REVIEW
+  VERIFIED
+  REJECTED
+  EXPIRING_SOON
+  EXPIRED
+  REVOKED
+}
+
+model ComplianceEnforcementPolicy {
+  id                      String                     @id @default(uuid())
+  companyId               String
+  company                 Company                    @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  operationType           String // "FACILITY_MANAGEMENT" | "SECURITY_GUARDING"
+  stage                   ComplianceEnforcementStage @default(OBSERVE)
+  pilotSiteIds            Json?
+  gracePeriodDays         Int                        @default(0)
+  requireVerifiedEmployee Boolean                    @default(true)
+  requireValidQid         Boolean                    @default(true)
+  defaultRenewalLeadDays  Int                        @default(30)
+  isActive                Boolean                    @default(true)
+  effectiveFrom           DateTime                   @default(now())
+  effectiveTo             DateTime?
+  approvedById            String?
+  approvedAt              DateTime?
+  remarks                 String?                    @db.Text
+  createdById             String?
+  updatedById             String?
+  createdAt               DateTime                   @default(now())
+  updatedAt               DateTime                   @updatedAt
+
+  @@unique([companyId, operationType], map: "uq_comp_enf_pol_comp_op")
+  @@index([companyId, operationType, stage], map: "idx_comp_enf_pol_comp_op_stage")
+  @@map("compliance_enforcement_policies")
+}
+
+model ComplianceDocumentTypeMaster {
+  id                     String                      @id @default(uuid())
+  companyId              String
+  company                Company                     @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  operationType          String // "FACILITY_MANAGEMENT" | "SECURITY_GUARDING" | "ALL"
+  code                   String
+  name                   String
+  category               String // IDENTITY | FOOD_SAFETY | HSE_COSH | HOSPITALITY | OTHER
+  description            String?                     @db.Text
+  expiryRequired         Boolean                     @default(true)
+  attachmentRequired     Boolean                     @default(true)
+  isMandatoryLegal       Boolean                     @default(false)
+  defaultRenewalLeadDays Int                         @default(30)
+  issuingAuthority       String?
+  isActive               Boolean                     @default(true)
+  createdById            String?
+  updatedById            String?
+  createdAt              DateTime                    @default(now())
+  updatedAt              DateTime                    @updatedAt
+
+  requirementRules  ComplianceRequirementRule[]
+  employeeDocuments EmployeeComplianceDocument[]
+
+  @@unique([companyId, code], map: "uq_comp_doc_type_comp_code")
+  @@index([companyId, operationType, isActive], map: "idx_comp_doc_type_comp_op_active")
+  @@map("compliance_document_type_masters")
+}
+
+model ComplianceRequirementRule {
+  id                 String                       @id @default(uuid())
+  companyId          String
+  company            Company                      @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  operationType      String // "FACILITY_MANAGEMENT" | "SECURITY_GUARDING"
+  documentTypeId     String
+  documentType       ComplianceDocumentTypeMaster @relation(fields: [documentTypeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  scopeType          ComplianceRuleScopeType      @default(OPERATION_TYPE)
+  sectorCode         String?
+  manpowerCategoryId String?
+  manpowerCategory   ManpowerCategory?            @relation(fields: [manpowerCategoryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  designation        String?
+  roleCode           String?
+  clientId           String?
+  client             ManpowerClient?              @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contractId         String?
+  contract           ManpowerContract?            @relation(fields: [contractId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  projectId          String?
+  project            ManpowerProject?             @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  siteId             String?
+  site               ManpowerSite?                @relation(fields: [siteId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  isMandatory        Boolean                      @default(true)
+  enforcementMode    String                       @default("HARD_BLOCK") // "HARD_BLOCK" | "WARNING_ONLY"
+  renewalLeadDays    Int                          @default(30)
+  effectiveFrom      DateTime                     @default(now())
+  effectiveTo        DateTime?
+  isActive           Boolean                      @default(true)
+  remarks            String?                      @db.Text
+  createdById        String?
+  updatedById        String?
+  createdAt          DateTime                     @default(now())
+  updatedAt          DateTime                     @updatedAt
+
+  @@index([companyId, operationType, scopeType, isActive], map: "idx_comp_rule_comp_op_scope")
+  @@index([documentTypeId], map: "idx_comp_rule_doc_type")
+  @@index([manpowerCategoryId], map: "idx_comp_rule_category")
+  @@index([clientId], map: "idx_comp_rule_client")
+  @@index([contractId], map: "idx_comp_rule_contract")
+  @@index([projectId], map: "idx_comp_rule_project")
+  @@index([siteId], map: "idx_comp_rule_site")
+  @@map("compliance_requirement_rules")
+}
+
+model EmployeeComplianceDocument {
+  id               String                       @id @default(uuid())
+  companyId        String
+  company          Company                      @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  operationType    String
+  employeeId       String
+  employee         Employee                     @relation("EmployeeComplianceDocs", fields: [employeeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  documentTypeId   String
+  documentType     ComplianceDocumentTypeMaster @relation(fields: [documentTypeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  documentNumber   String?
+  issuingAuthority String?
+  issueDate        DateTime?                    @db.Date
+  expiryDate       DateTime?                    @db.Date
+  status           ComplianceDocumentStatus     @default(PENDING_REVIEW)
+  fileStorageKey   String
+  fileName         String
+  fileMimeType     String
+  fileSizeBytes    Int
+  fileSha256       String
+  uploadedById     String?
+  uploadedBy       Employee?                    @relation("ComplianceDocUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  uploadedAt       DateTime                     @default(now())
+  verifiedById     String?
+  verifiedBy       Employee?                    @relation("ComplianceDocVerifiedBy", fields: [verifiedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  verifiedAt       DateTime?
+  rejectionReason  String?                      @db.Text
+  remarks          String?                      @db.Text
+  supersededById   String?
+  supersededBy     EmployeeComplianceDocument?  @relation("ComplianceDocSupersede", fields: [supersededById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  supersedes       EmployeeComplianceDocument[] @relation("ComplianceDocSupersede")
+  createdAt        DateTime                     @default(now())
+  updatedAt        DateTime                     @updatedAt
+
+  @@index([companyId, operationType, status], map: "idx_emp_comp_doc_comp_op_status")
+  @@index([employeeId, documentTypeId, status], map: "idx_emp_comp_doc_emp_type_status")
+  @@index([expiryDate, status], map: "idx_emp_comp_doc_expiry_status")
+  @@index([documentTypeId], map: "idx_emp_comp_doc_type")
+  @@index([uploadedById], map: "idx_emp_comp_doc_uploaded_by")
+  @@index([verifiedById], map: "idx_emp_comp_doc_verified_by")
+  @@index([supersededById], map: "idx_emp_comp_doc_superseded_by")
+  @@map("employee_compliance_documents")
+}
+
+model EmployeeVerificationHistory {
+  id                 String                      @id @default(uuid())
+  companyId          String
+  company            Company                     @relation(fields: [companyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  operationType      String
+  employeeId         String
+  employee           Employee                    @relation("EmployeeVerifHistory", fields: [employeeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  fromStatus         EmployeeVerificationStatus?
+  toStatus           EmployeeVerificationStatus
+  action             String
+  actedById          String?
+  actedBy            Employee?                   @relation("EmployeeVerifHistoryActor", fields: [actedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  actedByName        String?
+  actedByRole        String?
+  workflowInstanceId String?
+  remarks            String?                     @db.Text
+  metadata           Json?
+  createdAt          DateTime                    @default(now())
+
+  @@index([companyId, operationType, createdAt], map: "idx_emp_verif_hist_comp_op_dt")
+  @@index([employeeId, createdAt], map: "idx_emp_verif_hist_emp_dt")
+  @@index([actedById], map: "idx_emp_verif_hist_actor")
+  @@map("employee_verification_history")
 }

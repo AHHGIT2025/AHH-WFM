@@ -45,7 +45,10 @@ export async function isUserEligibleApprover(
   options?: {
     instanceCompanyId?: string | null;
     creatorId?: string | null;
+    submittedById?: string | null;
+    targetEmployeeId?: string | null;
     allowCreatorSelfApproval?: boolean;
+    enforceStrictSoD?: boolean;
     approvalRule?: string; // "ANY_ONE" | "ALL_REQUIRED"
   }
 ): Promise<ApproverEligibilityResult> {
@@ -82,8 +85,26 @@ export async function isUserEligibleApprover(
     }
   }
 
-  // 2. Segregation of Duties (SoD) creator check
-  if (options?.creatorId && !options.allowCreatorSelfApproval && !isSuperAdmin) {
+  // 2. Segregation of Duties (SoD) creator/submitter/target check
+  if (options?.enforceStrictSoD) {
+    // FM-1 strict SoD: NO ADMIN, SUPER_ADMIN, or isExplicitSelf bypass
+    const blockedActors = new Set<string>(
+      [options.creatorId, options.submittedById, options.targetEmployeeId]
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim())
+    );
+    const actorIds = [user.id, user.employeeId]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
+    if (actorIds.some((id) => blockedActors.has(id))) {
+      return {
+        isEligible: false,
+        isExplicit: false,
+        matchedBy: "NONE",
+        reason: "SOD_VIOLATION: Maker/Checker separation prohibits self-approval or verifying your own submission"
+      };
+    }
+  } else if (options?.creatorId && !options.allowCreatorSelfApproval && !isSuperAdmin) {
     const isCreator = user.id === options.creatorId || (user.employeeId && user.employeeId === options.creatorId);
     if (isCreator) {
       // Check if user was explicitly named as self-approver

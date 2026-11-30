@@ -14,7 +14,8 @@ const MODULE_OPTIONS = [
   { value: "RENEWAL", label: "Contract Renewals" },
   { value: "CLEARANCE", label: "Employee Clearance" },
   { value: "LEAVE", label: "Leave Requests" },
-  { value: "CALENDAR", label: "Manpower Calendars" }
+  { value: "CALENDAR", label: "Manpower Calendars" },
+  { value: "FM_EMPLOYEE_VERIFICATION", label: "FM Employee Verification" }
 ];
 
 export default function ApprovalCenterPage() {

@@ -21,6 +21,9 @@ export interface ExecuteWorkflowActionParams {
   user: UserSessionContext;
   remarks?: string;
   creatorId?: string | null;
+  submittedById?: string | null;
+  targetEmployeeId?: string | null;
+  enforceStrictSoD?: boolean;
   tx?: any;
 }
 
@@ -172,7 +175,17 @@ export class WorkflowEngine {
    * SoD guard, and fail-closed parallel rule protection.
    */
   static async executeAction(params: ExecuteWorkflowActionParams) {
-    const { instanceId, action, user, remarks, creatorId, tx } = params;
+    const {
+      instanceId,
+      action,
+      user,
+      remarks,
+      creatorId,
+      submittedById,
+      targetEmployeeId,
+      enforceStrictSoD,
+      tx
+    } = params;
     const db = tx || prisma;
 
     const instance = await db.workflowInstance.findUnique({
@@ -207,9 +220,15 @@ export class WorkflowEngine {
     }
 
     // Authoritative Approver Eligibility Resolution
+    const strictSoD =
+      enforceStrictSoD === true ||
+      instance.moduleType === 'FM_EMPLOYEE_VERIFICATION';
     const eligibility = await isUserEligibleApprover(user, currentLevel.approvers, {
       instanceCompanyId: instance.companyId,
       creatorId,
+      submittedById,
+      targetEmployeeId,
+      enforceStrictSoD: strictSoD,
       approvalRule: currentLevel.approvalRule
     });
 

@@ -3,6 +3,7 @@ import { mockDb, isDbConnected, readDb, writeDb } from "@ahh-wfm/mock-data";
 import { checkApiAuth, canAccessCompany } from "@/lib/api-guards";
 import { canAccessEmployeeRecord, canViewWorkforceDirectory, hasPermission, isAdminUser } from "@/lib/permissions";
 import { prisma } from "@ahh-wfm/database";
+import { handleEmployeeIdentityUpdateForVerification } from "@/lib/compliance-verification-service";
 
 function normalizeEmployee(emp: any) {
   if (!emp) return emp;
@@ -425,6 +426,39 @@ export async function PATCH(request: Request, { params }: RouteParams) {
 
     if (!updated) {
       return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+    }
+
+    // FM-1A: Non-resetting HR identity update guard — never resets VERIFIED to REGISTERED;
+    // material identity mutations on VERIFIED employees transition to REQUIRES_REVERIFICATION or EXPIRED with audit.
+    try {
+      await handleEmployeeIdentityUpdateForVerification({
+        employeeId: targetId,
+        previous: {
+          companyId: (currentEmp as any).companyId,
+          operationType: (currentEmp as any).operationType,
+          verificationStatus: (currentEmp as any).verificationStatus,
+          qidNumber: (currentEmp as any).qidNumber,
+          qidExpiryDate: (currentEmp as any).qidExpiryDate
+            ? new Date((currentEmp as any).qidExpiryDate)
+            : null,
+        },
+        next: {
+          qidNumber: qidNumber !== undefined ? (qidNumber ? String(qidNumber).trim() : null) : undefined,
+          qidExpiryDate:
+            qidExpiryDate !== undefined
+              ? qidExpiryDate
+                ? new Date(qidExpiryDate)
+                : null
+              : undefined,
+          operationType: payload.operationType !== undefined ? payload.operationType : undefined,
+        },
+        actorId: user?.employeeId || user?.id || null,
+        actorName: user?.name || null,
+        actorRole: user?.role || null,
+        source: "EMPLOYEE_PATCH",
+      });
+    } catch (verifSyncErr) {
+      console.warn("[PATCH /api/v1/employees] Verification identity sync check skipped:", verifSyncErr);
     }
 
     const employeesList = await mockDb.getEmployees();
