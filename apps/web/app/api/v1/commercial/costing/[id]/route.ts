@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "@/lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import { calculateCostingEstimate, serializeCostingEstimate, serializeCostingVersion } from "@/lib/precontract-costing";
 import { enrichCaseWithClientInfo } from "@/lib/commercial-client-resolution";
@@ -49,9 +49,11 @@ export async function GET(
       );
     }
 
-    if (user?.companyId && !isAdminUser(user) && !hasPermission(user, "precontract.costing.crossCompany") && estimate.companyId && estimate.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    const companyErr = checkRecordCompanyAccess(user, estimate.companyId, {
+      crossCompanyPermissions: ["precontract.costing.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     const enrichedCase = estimate.case ? await enrichCaseWithClientInfo(estimate.case) : estimate.case;
     return NextResponse.json({ estimate: serializeCostingEstimate({ ...estimate, case: enrichedCase }) });
@@ -124,9 +126,11 @@ export async function PATCH(
       return NextResponse.json({ error: "Forbidden: You do not have permission to edit costing estimates." }, { status: 403 });
     }
 
-    if (user?.companyId && !isAdminUser(user) && !hasPermission(user, "precontract.costing.crossCompany") && estimate.companyId && estimate.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    const companyErr = checkRecordCompanyAccess(user, estimate.companyId, {
+      crossCompanyPermissions: ["precontract.costing.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     if (overrides.length > 0 && !hasOverride) {
       return NextResponse.json({ error: "Forbidden: You do not have permission to override rate or cost line items." }, { status: 403 });

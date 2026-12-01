@@ -192,9 +192,10 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Commercial opportunity case not found." }, { status: 404 });
     }
 
-    // Company Boundary Check (fail closed; prevents cross-company probing or survey creation)
+    // Company Boundary Check (fail closed; prevents cross-company or unassigned-company probing/survey creation)
     const companyErr = checkRecordCompanyAccess(user, opportunityCase.companyId, {
       crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
     });
     if (companyErr) return companyErr;
 

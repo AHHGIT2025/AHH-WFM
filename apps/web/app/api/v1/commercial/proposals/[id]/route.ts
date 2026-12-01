@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "../../../../../../lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "../../../../../../lib/api-guards";
 import { hasPermission } from "../../../../../../lib/permissions";
 import { toClientSafeProposalDTO } from "../../../../../../lib/precontract-proposal";
 
@@ -49,10 +49,11 @@ export async function GET(
       return NextResponse.json({ error: "Proposal not found." }, { status: 404 });
     }
 
-    const canCrossCompany = hasPermission(user, "precontract.proposal.crossCompany") || user.role === "SUPER_ADMIN" || user.role === "ADMIN" || hasPermission(user, "manpower.admin.full_access");
-    if (!canCrossCompany && proposal.companyId && user.companyId && proposal.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Access to this company proposal is restricted." }, { status: 403 });
-    }
+    const companyErr = checkRecordCompanyAccess(user, proposal.companyId, {
+      crossCompanyPermissions: ["precontract.proposal.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     const dto = toClientSafeProposalDTO(proposal, proposal.versions[0]);
 
@@ -109,6 +110,12 @@ export async function PATCH(
     if (!proposal) {
       return NextResponse.json({ error: "Proposal not found." }, { status: 404 });
     }
+
+    const patchCompanyErr = checkRecordCompanyAccess(session.user as any, proposal.companyId, {
+      crossCompanyPermissions: ["precontract.proposal.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (patchCompanyErr) return patchCompanyErr;
 
     const currentVersion = proposal.versions[0];
     if (!currentVersion) {

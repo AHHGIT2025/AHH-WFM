@@ -54,6 +54,7 @@ export async function POST(
     // Company Boundary Check (fail closed)
     const companyErr = checkRecordCompanyAccess(user, survey.companyId, {
       crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
     });
     if (companyErr) return companyErr;
 

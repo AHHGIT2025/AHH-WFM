@@ -211,7 +211,10 @@ export async function POST(req: NextRequest) {
     } else if (preContractCaseId) {
       const pcase = await prisma.preContractCase.findUnique({ where: { id: preContractCaseId } });
       if (!pcase) return NextResponse.json({ error: "Referenced pre-contract case not found." }, { status: 404 });
-      const companyErr = checkRecordCompanyAccess(user, pcase.companyId, { allowSuperAdminOnly: true });
+      const companyErr = checkRecordCompanyAccess(user, pcase.companyId, {
+        allowSuperAdminOnly: true,
+        requireAssignedCompany: true,
+      });
       if (companyErr) return companyErr;
       targetCompanyId = pcase.companyId || targetCompanyId;
       if (pcase.operationType) targetOperationType = pcase.operationType;

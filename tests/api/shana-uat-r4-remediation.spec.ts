@@ -2,7 +2,19 @@ import crypto from "crypto";
 import { getServerSession } from "next-auth/next";
 import { prisma } from "@ahh-wfm/database";
 import { GET as getClientOptions } from "../../apps/web/app/api/v1/commercial/opportunities/client-options/route";
-import { GET as getOpportunities } from "../../apps/web/app/api/v1/commercial/opportunities/route";
+import {
+  GET as getOpportunities,
+  POST as createOpportunity,
+  PATCH as patchOpportunity,
+} from "../../apps/web/app/api/v1/commercial/opportunities/route";
+import { POST as submitOpportunityWorkflow } from "../../apps/web/app/api/v1/commercial/opportunities/[id]/workflow/route";
+import {
+  GET as getCrmProspects,
+  POST as createCrmProspect,
+  PATCH as patchCrmProspect,
+} from "../../apps/web/app/api/v1/commercial/crm/route";
+import { POST as createCosting } from "../../apps/web/app/api/v1/commercial/costing/route";
+import { POST as createProposal } from "../../apps/web/app/api/v1/commercial/proposals/route";
 import { GET as getCostConfigs } from "../../apps/web/app/api/v1/settings/commercial-contract/cost-configurations/[entityType]/route";
 import { GET as getVersions } from "../../apps/web/app/api/v1/settings/commercial-contract/cost-configurations/[entityType]/[id]/versions/route";
 import {
@@ -477,6 +489,198 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       await prisma.preContractSurvey.deleteMany({ where: { id: SURVEY_DATE_ID } }).catch(() => {});
       await prisma.preContractCase.deleteMany({ where: { id: OPP_DATE_ID } }).catch(() => {});
       await prisma.company.deleteMany({ where: { id: COMP_DATE_ISO } }).catch(() => {});
+    }
+  });
+
+  test("Task A Fail-Closed Hardening: Restricted users CANNOT mutate, link, submit, cost, or propose against NULL/unassigned company records; absent user companyId fails closed; ADMIN retains authorized access", async () => {
+    const PROSPECT_UNASSIGNED = `PR-NULL-${RUN}`;
+    const OPP_UNASSIGNED = `OPP-NULL-${RUN}`;
+    const SURVEY_UNASSIGNED = `SURV-NULL-${RUN}`;
+    const creatorWithCrmPerms = {
+      user: {
+        ...creatorSession.user,
+        permissions: [
+          ...creatorSession.user.permissions,
+          "commercial.crm.view",
+          "commercial.crm.manage",
+          "precontract.workflow.submit",
+          "precontract.costing.manage",
+          "precontract.proposal.manage",
+        ],
+      },
+    };
+    const noCompanyUser = {
+      user: {
+        id: `USR-NOCOMP-${RUN}`,
+        employeeId: `USR-NOCOMP-${RUN}`,
+        role: "COMMERCIAL_CREATOR",
+        companyId: null,
+        permissions: [
+          "commercial.opportunities.view",
+          "commercial.opportunities.manage",
+          "commercial.crm.view",
+          "commercial.crm.manage",
+        ],
+        operationAccess: {
+          allowedSecurityGuarding: true,
+          allowedFacilityManagement: false,
+        },
+      },
+    };
+
+    try {
+      await prisma.preContractProspectClient.create({
+        data: {
+          id: PROSPECT_UNASSIGNED,
+          name: `R4 Unassigned Prospect ${RUN}`,
+          companyId: null,
+          operationType: "SECURITY_GUARDING",
+          duplicateCheckStatus: "CLEARED",
+          isActive: true,
+        },
+      });
+      await prisma.preContractCase.create({
+        data: {
+          id: OPP_UNASSIGNED,
+          title: `R4 Unassigned Opp ${RUN}`,
+          companyId: null,
+          operationType: "SECURITY_GUARDING",
+          lifecycle: "DRAFT",
+          businessOutcome: "OPEN",
+          createdBy: UAT_CREATOR_ID,
+        },
+      });
+      await prisma.preContractSurvey.create({
+        data: {
+          id: SURVEY_UNASSIGNED,
+          caseId: OPP_UNASSIGNED,
+          companyId: null,
+          lifecycle: "COMPLETED",
+          operationType: "SECURITY_GUARDING",
+          conductedBy: UAT_CREATOR_ID,
+        },
+      });
+
+      // 1. Restricted user CANNOT PATCH an UNASSIGNED (null companyId) opportunity -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resPatchNullOpp = await patchOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: OPP_UNASSIGNED, title: "Hijacked Unassigned Opp" }),
+        })
+      );
+      expect(resPatchNullOpp.status).toBe(403);
+
+      // 2. Restricted user CANNOT POST an opportunity linked to an UNASSIGNED prospect -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resPostLinkNullProspect = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: "Should Fail Null Prospect Link",
+            prospectClientId: PROSPECT_UNASSIGNED,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resPostLinkNullProspect.status).toBe(403);
+
+      // 3. Restricted user CANNOT PATCH own opportunity to link an UNASSIGNED prospect -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resPatchLinkNullProspect = await patchOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: OPP_A_ID, prospectClientId: PROSPECT_UNASSIGNED }),
+        })
+      );
+      expect(resPatchLinkNullProspect.status).toBe(403);
+
+      // 4. Restricted user CANNOT PATCH an UNASSIGNED CRM prospect -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resPatchNullProspect = await patchCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: PROSPECT_UNASSIGNED, name: "Hijacked Prospect" }),
+        })
+      );
+      expect(resPatchNullProspect.status).toBe(403);
+
+      // 5. Restricted user CANNOT submit workflow on an UNASSIGNED opportunity -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resWfNullOpp = await submitOpportunityWorkflow(
+        new Request(`http://localhost:3100/api/v1/commercial/opportunities/${OPP_UNASSIGNED}/workflow`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "SUBMIT" }),
+        }),
+        { params: { id: OPP_UNASSIGNED } }
+      );
+      expect(resWfNullOpp.status).toBe(403);
+
+      // 6. Restricted user CANNOT create costing or proposal against an UNASSIGNED opportunity -> 403
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resCostNullOpp = await createCosting(
+        new Request("http://localhost:3100/api/v1/commercial/costing", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ caseId: OPP_UNASSIGNED, surveyId: SURVEY_UNASSIGNED }),
+        })
+      );
+      expect(resCostNullOpp.status).toBe(403);
+
+      mockedGetSession.mockResolvedValueOnce(creatorWithCrmPerms);
+      const resPropNullOpp = await createProposal(
+        new Request("http://localhost:3100/api/v1/commercial/proposals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ caseId: OPP_UNASSIGNED, costEstimateId: "dummy", costEstimateVersionId: "dummy", title: "Should Fail" }),
+        }) as any
+      );
+      expect(resPropNullOpp.status).toBe(403);
+
+      // 7. User with NO companyId (absent company identity) fails closed on CRM GET, CRM POST, and Opportunity POST -> 403
+      mockedGetSession.mockResolvedValueOnce(noCompanyUser);
+      const resNoCompCrmGet = await getCrmProspects(new Request("http://localhost:3100/api/v1/commercial/crm"));
+      expect(resNoCompCrmGet.status).toBe(403);
+
+      mockedGetSession.mockResolvedValueOnce(noCompanyUser);
+      const resNoCompCrmPost = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "No Company Prospect", operationType: "SECURITY_GUARDING" }),
+        })
+      );
+      expect(resNoCompCrmPost.status).toBe(403);
+
+      mockedGetSession.mockResolvedValueOnce(noCompanyUser);
+      const resNoCompOppPost = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "No Company Opp", operationType: "SECURITY_GUARDING" }),
+        })
+      );
+      expect(resNoCompOppPost.status).toBe(403);
+
+      // 8. Authorized ADMIN preserves legitimate access to PATCH unassigned prospect/opportunity
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminPatchNullProspect = await patchCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: PROSPECT_UNASSIGNED, contactPersonName: "Admin Verified" }),
+        })
+      );
+      expect(resAdminPatchNullProspect.status).toBe(200);
+    } finally {
+      await prisma.preContractSurvey.deleteMany({ where: { id: SURVEY_UNASSIGNED } }).catch(() => {});
+      await prisma.preContractCase.deleteMany({ where: { id: OPP_UNASSIGNED } }).catch(() => {});
+      await prisma.preContractProspectClient.deleteMany({ where: { id: PROSPECT_UNASSIGNED } }).catch(() => {});
     }
   });
 });

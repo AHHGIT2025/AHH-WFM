@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "@/lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import { assessCostingValidation, formatCostingValidationBlockError, generateCostingSnapshot, serializeCostingEstimate } from "@/lib/precontract-costing";
 import { resolveCommercialWorkflowTemplate } from "@/lib/commercial-workflow-template";
@@ -64,10 +64,12 @@ export async function POST(
       return NextResponse.json({ error: "Costing estimate not found." }, { status: 404 });
     }
 
-    // 2. Company Boundary Check
-    if (user?.companyId && !isAdminUser(user) && !hasPermission(user, "precontract.costing.crossCompany") && estimate.companyId && estimate.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    // 2. Company Boundary Check (fail closed on unassigned/null or unauthorized company ownership)
+    const companyErr = checkRecordCompanyAccess(user, estimate.companyId, {
+      crossCompanyPermissions: ["precontract.costing.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     // 3. Operation Scope Check
     if (!isAdminUser(user) && !hasPermission(user, "manpower.admin.full_access")) {

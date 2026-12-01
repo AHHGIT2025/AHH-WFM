@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "../../../../../lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "../../../../../lib/api-guards";
 import { hasPermission, isAdminUser } from "../../../../../lib/permissions";
 import {
   buildDuplicateQuotationConflictPayload,
@@ -178,18 +178,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const canCrossCompany =
-      hasPermission(user, "precontract.proposal.crossCompany") ||
-      isAdminUser(user) ||
-      hasPermission(user, "manpower.admin.full_access");
-    if (!canCrossCompany && pcCase.companyId) {
-      if (user.allowedCompanyIds && user.allowedCompanyIds.length > 0 && !user.allowedCompanyIds.includes(pcCase.companyId)) {
-        return NextResponse.json({ error: "Forbidden: You are not authorized to create proposals for this company." }, { status: 403 });
-      }
-      if (user.companyId && pcCase.companyId !== user.companyId) {
-        return NextResponse.json({ error: "Forbidden: You are not authorized to create proposals for this company." }, { status: 403 });
-      }
-    }
+    const companyErr = checkRecordCompanyAccess(user, pcCase.companyId, {
+      crossCompanyPermissions: ["precontract.proposal.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     if (!isAdminUser(user) && !hasPermission(user, "manpower.admin.full_access")) {
       const allowedSG = user?.operationAccess?.allowedSecurityGuarding ?? user?.allowedSecurityGuarding ?? true;

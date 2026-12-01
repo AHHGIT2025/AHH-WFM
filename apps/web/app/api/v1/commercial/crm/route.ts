@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "@/lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess, getAuthorizedCompanyIds } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 
 export async function GET(request: Request) {
@@ -29,9 +29,26 @@ export async function GET(request: Request) {
   let companyId = searchParams.get("companyId") || undefined;
   let operationType = searchParams.get("operationType") || undefined;
 
-  // Company Isolation
-  if (user?.companyId && !isAdminUser(user) && !hasPermission(user, "commercial.commandCenter.crossCompany")) {
-    companyId = user.companyId;
+  // Company Isolation (fail closed: exclude null & unauthorized companies for restricted users)
+  const canCrossCompanyGet =
+    isAdminUser(user) ||
+    hasPermission(user, "manpower.admin.full_access") ||
+    hasPermission(user, "commercial.commandCenter.crossCompany");
+  const authorizedGetCompanyIds = getAuthorizedCompanyIds(user) || [];
+  if (!canCrossCompanyGet) {
+    if (authorizedGetCompanyIds.length === 0) {
+      return NextResponse.json(
+        { error: "Forbidden: Company identity is required to view prospective client CRM records." },
+        { status: 403 }
+      );
+    }
+    if (companyId) {
+      if (!authorizedGetCompanyIds.includes(companyId)) {
+        return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
+      }
+    } else if (authorizedGetCompanyIds.length === 1) {
+      companyId = authorizedGetCompanyIds[0];
+    }
   }
 
   // SG / FM Scope Isolation
@@ -64,7 +81,11 @@ export async function GET(request: Request) {
   try {
     const where: any = { isActive: true };
 
-    if (companyId) where.companyId = companyId;
+    if (!canCrossCompanyGet && !companyId && authorizedGetCompanyIds.length > 1) {
+      where.companyId = { in: authorizedGetCompanyIds };
+    } else if (companyId) {
+      where.companyId = companyId;
+    }
     if (operationType && operationType !== "ALL") where.operationType = operationType;
     if (duplicateStatus && duplicateStatus !== "ALL") where.duplicateCheckStatus = duplicateStatus;
 
@@ -145,7 +166,32 @@ export async function POST(request: Request) {
       );
     }
 
-    const effectiveCompanyId = user?.companyId && !isAdminUser(user) ? user.companyId : companyId || null;
+    const canCrossCompanyPost =
+      isAdminUser(user) ||
+      hasPermission(user, "manpower.admin.full_access") ||
+      hasPermission(user, "commercial.commandCenter.crossCompany");
+    const requestedCompanyId =
+      typeof companyId === "string" && companyId.trim().length > 0 ? companyId.trim() : null;
+    const authorizedPostCompanyIds = getAuthorizedCompanyIds(user) || [];
+    let effectiveCompanyId: string | null = requestedCompanyId;
+    if (!canCrossCompanyPost) {
+      if (authorizedPostCompanyIds.length === 0) {
+        return NextResponse.json(
+          { error: "Forbidden: Company identity is required to create prospective client CRM records." },
+          { status: 403 }
+        );
+      }
+      if (requestedCompanyId) {
+        if (!authorizedPostCompanyIds.includes(requestedCompanyId)) {
+          return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
+        }
+        effectiveCompanyId = requestedCompanyId;
+      } else {
+        effectiveCompanyId =
+          (typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null) ||
+          authorizedPostCompanyIds[0];
+      }
+    }
     const effectiveOpType = operationType || "SECURITY_GUARDING";
 
     // SG / FM Scope Isolation Check
@@ -274,10 +320,12 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: "Prospect Client record not found." }, { status: 404 });
     }
 
-    // Company scope check
-    if (user?.companyId && !isAdminUser(user) && existing.companyId && existing.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    // Company scope check (fail closed on unassigned/null or unauthorized company ownership)
+    const companyErr = checkRecordCompanyAccess(user, existing.companyId, {
+      crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     // SG / FM Scope Isolation Check
     if (!isAdminUser(user) && !hasPermission(user, "manpower.admin.full_access")) {

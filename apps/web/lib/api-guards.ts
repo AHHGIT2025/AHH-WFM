@@ -432,6 +432,7 @@ export function checkRecordCompanyAccess(
   options?: {
     crossCompanyPermissions?: string[];
     allowSuperAdminOnly?: boolean;
+    requireAssignedCompany?: boolean;
   }
 ): NextResponse | null {
   const scope = resolveCompanyScope(user, options);
@@ -439,15 +440,16 @@ export function checkRecordCompanyAccess(
   if (scope.canCrossCompany) return null;
 
   const recComp = typeof recordCompanyId === "string" && recordCompanyId.trim().length > 0 ? recordCompanyId.trim() : null;
-  if (scope.companyId) {
-    if (recComp && recComp !== scope.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
-    return null;
+  if (options?.requireAssignedCompany && !recComp) {
+    return NextResponse.json(
+      { error: "Forbidden: Record has unassigned company ownership and cannot be accessed or modified by a company-scoped user." },
+      { status: 403 }
+    );
   }
 
-  if (scope.allowedCompanyIds.length > 0) {
-    if (recComp && !scope.allowedCompanyIds.includes(recComp)) {
+  const authorizedIds = getAuthorizedCompanyIds(user) || [];
+  if (authorizedIds.length > 0) {
+    if (recComp && !authorizedIds.includes(recComp)) {
       return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
     }
     return null;

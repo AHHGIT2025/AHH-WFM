@@ -57,6 +57,7 @@ export async function GET(
     // Company Boundary Check (fail closed)
     const companyErr = checkRecordCompanyAccess(user, survey.companyId, {
       crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
     });
     if (companyErr) return companyErr;
 
@@ -192,6 +193,7 @@ export async function PATCH(
     // Company Boundary Check (fail closed)
     const companyErr = checkRecordCompanyAccess(user, existing.companyId, {
       crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
     });
     if (companyErr) return companyErr;
 

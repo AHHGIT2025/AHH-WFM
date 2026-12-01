@@ -309,7 +309,45 @@ export async function POST(request: Request) {
       );
     }
 
-    const effectiveCompanyId = user?.companyId && !isAdminUser(user) ? user.companyId : companyId || null;
+    const canCrossCompanyPost =
+      isAdminUser(user) ||
+      hasPermission(user, "manpower.admin.full_access") ||
+      hasPermission(user, "commercial.commandCenter.crossCompany");
+    const requestedCompanyId =
+      typeof companyId === "string" && companyId.trim().length > 0 ? companyId.trim() : null;
+    const postSessionCompanyId =
+      typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
+    const postTopLevelAllowed = Array.isArray(user?.allowedCompanyIds)
+      ? user.allowedCompanyIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+      : [];
+    const postAuthorizedCompanyIds = Array.from(
+      new Set([
+        ...(postSessionCompanyId ? [postSessionCompanyId] : []),
+        ...getAuthorizedCompanyIds(user),
+        ...postTopLevelAllowed,
+      ])
+    );
+
+    let effectiveCompanyId: string | null = requestedCompanyId;
+    if (!canCrossCompanyPost) {
+      if (postAuthorizedCompanyIds.length === 0) {
+        return NextResponse.json(
+          { error: "Forbidden: Company identity is required to create commercial opportunity cases." },
+          { status: 403 }
+        );
+      }
+      if (requestedCompanyId) {
+        if (!postAuthorizedCompanyIds.includes(requestedCompanyId)) {
+          return NextResponse.json(
+            { error: "Forbidden: Company boundary violation." },
+            { status: 403 }
+          );
+        }
+        effectiveCompanyId = requestedCompanyId;
+      } else {
+        effectiveCompanyId = postSessionCompanyId || postAuthorizedCompanyIds[0];
+      }
+    }
     const effectiveOpType = operationType || "SECURITY_GUARDING";
 
     // SG / FM Scope Isolation Check
@@ -349,7 +387,20 @@ export async function POST(request: Request) {
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
-      if (effectiveCompanyId && prospect.companyId && prospect.companyId !== effectiveCompanyId) {
+      if (!canCrossCompanyPost) {
+        if (!prospect.companyId || !postAuthorizedCompanyIds.includes(prospect.companyId)) {
+          return NextResponse.json(
+            { error: "Forbidden: Selected Prospect Client has unassigned or unauthorized company ownership." },
+            { status: 403 }
+          );
+        }
+        if (effectiveCompanyId && prospect.companyId !== effectiveCompanyId) {
+          return NextResponse.json(
+            { error: "Forbidden: Selected Prospect Client belongs to a different company." },
+            { status: 403 }
+          );
+        }
+      } else if (effectiveCompanyId && prospect.companyId && prospect.companyId !== effectiveCompanyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
           { status: 403 }
@@ -450,15 +501,36 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: "Commercial opportunity case not found." }, { status: 404 });
     }
 
-    // Company boundary check (fail closed when companyId is missing for non-cross-company actors)
-    const canCrossCompanyDelete =
+    // Company boundary check (fail closed when user or record companyId is missing/unauthorized for non-cross-company actors)
+    const canCrossCompanyPatch =
       isAdminUser(user) ||
       hasPermission(user, "manpower.admin.full_access") ||
       hasPermission(user, "commercial.commandCenter.crossCompany");
-    const deleteSessionCompanyId =
+    const patchSessionCompanyId =
       typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
-    if (!canCrossCompanyDelete && (!deleteSessionCompanyId || (existing.companyId && existing.companyId !== deleteSessionCompanyId))) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
+    const patchTopLevelAllowed = Array.isArray(user?.allowedCompanyIds)
+      ? user.allowedCompanyIds.filter((cid: unknown): cid is string => typeof cid === "string" && cid.trim().length > 0)
+      : [];
+    const patchAuthorizedCompanyIds = Array.from(
+      new Set([
+        ...(patchSessionCompanyId ? [patchSessionCompanyId] : []),
+        ...getAuthorizedCompanyIds(user),
+        ...patchTopLevelAllowed,
+      ])
+    );
+    if (!canCrossCompanyPatch) {
+      if (patchAuthorizedCompanyIds.length === 0) {
+        return NextResponse.json(
+          { error: "Forbidden: Company identity is required to modify commercial opportunity cases." },
+          { status: 403 }
+        );
+      }
+      if (!existing.companyId || !patchAuthorizedCompanyIds.includes(existing.companyId)) {
+        return NextResponse.json(
+          { error: "Forbidden: Company boundary violation (unassigned or unauthorized opportunity ownership)." },
+          { status: 403 }
+        );
+      }
     }
 
     // SG / FM Scope Isolation Check
@@ -504,7 +576,20 @@ export async function PATCH(request: Request) {
       if (!prospect) {
         return NextResponse.json({ error: "Selected Prospect Client does not exist." }, { status: 400 });
       }
-      if (existing.companyId && prospect.companyId && prospect.companyId !== existing.companyId) {
+      if (!canCrossCompanyPatch) {
+        if (!prospect.companyId || !patchAuthorizedCompanyIds.includes(prospect.companyId)) {
+          return NextResponse.json(
+            { error: "Forbidden: Selected Prospect Client has unassigned or unauthorized company ownership." },
+            { status: 403 }
+          );
+        }
+        if (!existing.companyId || prospect.companyId !== existing.companyId) {
+          return NextResponse.json(
+            { error: "Forbidden: Selected Prospect Client belongs to a different company." },
+            { status: 403 }
+          );
+        }
+      } else if (existing.companyId && prospect.companyId && prospect.companyId !== existing.companyId) {
         return NextResponse.json(
           { error: "Forbidden: Selected Prospect Client belongs to a different company." },
           { status: 403 }

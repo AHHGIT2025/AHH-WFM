@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "../../../../../../../lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "../../../../../../../lib/api-guards";
 import { toClientSafeProposalDTO } from "../../../../../../../lib/precontract-proposal";
 import { assessCostingValidation, formatCostingValidationBlockError } from "../../../../../../../lib/precontract-costing";
 import { isAllowlistedUatCostingRecord, UAT_UNVALIDATED_COSTING_BANNER } from "../../../../../../../lib/uat-costing-exception";
@@ -52,6 +52,12 @@ export async function POST(
     if (!proposal) {
       return NextResponse.json({ error: "Proposal not found." }, { status: 404 });
     }
+
+    const issueCompanyErr = checkRecordCompanyAccess(user, proposal.companyId, {
+      crossCompanyPermissions: ["precontract.proposal.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (issueCompanyErr) return issueCompanyErr;
 
     const currentVersion = proposal.versions[0];
     if (!currentVersion) {

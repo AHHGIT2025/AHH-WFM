@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth } from "@/lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import { calculateCostingEstimate, serializeCostingEstimate } from "@/lib/precontract-costing";
 import { findActiveProposalsByCostingVersionIds } from "@/lib/precontract-proposal";
@@ -187,10 +187,12 @@ export async function POST(request: Request) {
       );
     }
 
-    // Company boundary check
-    if (user?.companyId && !isAdminUser(user) && !hasPermission(user, "precontract.costing.crossCompany") && opCase.companyId && opCase.companyId !== user.companyId) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    // Company boundary check (fail closed on unassigned/null or unauthorized company ownership)
+    const companyErr = checkRecordCompanyAccess(user, opCase.companyId, {
+      crossCompanyPermissions: ["precontract.costing.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     // SG / FM Scope Isolation Check
     if (!isAdminUser(user) && !hasPermission(user, "manpower.admin.full_access")) {

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma, PreContractLifecycle } from "@ahh-wfm/database";
-import { checkApiAuth } from "@/lib/api-guards";
+import { checkApiAuth, checkRecordCompanyAccess } from "@/lib/api-guards";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import { canSubmitOpportunity } from "@/lib/opportunity-workflow-helpers";
 import { resolveCommercialWorkflowTemplate } from "@/lib/commercial-workflow-template";
@@ -51,16 +51,12 @@ export async function POST(
       );
     }
 
-    // 2. Company Boundary Check (fail closed when companyId is missing for non-cross-company actors)
-    const canCrossCompany =
-      isAdminUser(user) ||
-      hasPermission(user, "manpower.admin.full_access") ||
-      hasPermission(user, "commercial.commandCenter.crossCompany");
-    const sessionCompanyId =
-      typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
-    if (!canCrossCompany && (!sessionCompanyId || (opportunityCase.companyId && opportunityCase.companyId !== sessionCompanyId))) {
-      return NextResponse.json({ error: "Forbidden: Company boundary violation." }, { status: 403 });
-    }
+    // 2. Company Boundary Check (fail closed when user or record companyId is missing/unauthorized for non-cross-company actors)
+    const companyErr = checkRecordCompanyAccess(user, opportunityCase.companyId, {
+      crossCompanyPermissions: ["commercial.commandCenter.crossCompany"],
+      requireAssignedCompany: true,
+    });
+    if (companyErr) return companyErr;
 
     // 3. SG / FM Scope Isolation Check
     if (!isAdminUser(user) && !hasPermission(user, "manpower.admin.full_access")) {

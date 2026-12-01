@@ -28,7 +28,10 @@ export async function PATCH(
       return NextResponse.json({ error: "Task not found." }, { status: 404 });
     }
 
-    const companyErr = checkRecordCompanyAccess(user, existingTask.companyId, { allowSuperAdminOnly: true });
+    const companyErr = checkRecordCompanyAccess(user, existingTask.companyId, {
+      allowSuperAdminOnly: true,
+      requireAssignedCompany: true,
+    });
     if (companyErr) return companyErr;
 
     const updateData: any = {};
