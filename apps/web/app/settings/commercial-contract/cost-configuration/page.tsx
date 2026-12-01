@@ -48,6 +48,18 @@ function statusBadgeVariant(status: string): "success" | "neutral" | "warning" |
   return "neutral";
 }
 
+function getVersionEffectiveness(
+  v: RateCardVersion,
+  nowMs: number = Date.now()
+): "EFFECTIVE" | "SCHEDULED" | "EXPIRED" | "INACTIVE" {
+  if (v.status !== "ACTIVE") return "INACTIVE";
+  const from = new Date(v.effectiveFrom).getTime();
+  const to = v.effectiveTo ? new Date(v.effectiveTo).getTime() : Infinity;
+  if (nowMs < from) return "SCHEDULED";
+  if (nowMs >= to) return "EXPIRED";
+  return "EFFECTIVE";
+}
+
 export default function CostConfigurationPage() {
   const { data: session, status } = useSession();
   const user = session?.user as any;
@@ -99,14 +111,8 @@ export default function CostConfigurationPage() {
           const match = list.find((m) => m.id === prev.id);
           if (match) return match;
         }
-        const now = Date.now();
         const effectiveActiveMaster = list.find((m) =>
-          (m.versions || []).some((v) => {
-            if (v.status !== "ACTIVE") return false;
-            const from = new Date(v.effectiveFrom).getTime();
-            const to = v.effectiveTo ? new Date(v.effectiveTo).getTime() : Infinity;
-            return from <= now && now < to;
-          })
+          (m.versions || []).some((v) => getVersionEffectiveness(v) === "EFFECTIVE")
         );
         if (effectiveActiveMaster) return effectiveActiveMaster;
         const anyActiveMaster = list.find((m) => (m.versions || []).some((v) => v.status === "ACTIVE"));
@@ -344,8 +350,19 @@ export default function CostConfigurationPage() {
   }
 
   const latestVersion = versions[0] || selectedMaster?.versions?.[0] || null;
-  const activeVersion = versions.find((v) => v.status === "ACTIVE") || selectedMaster?.versions?.find((v) => v.status === "ACTIVE") || null;
-  const activeMastersCount = rateCards.filter((m) => (m.versions || []).some((v) => v.status === "ACTIVE")).length;
+  const effectiveActiveVersion =
+    versions.find((v) => getVersionEffectiveness(v) === "EFFECTIVE") ||
+    selectedMaster?.versions?.find((v) => getVersionEffectiveness(v) === "EFFECTIVE") ||
+    null;
+  const nonEffectiveActiveVersion = !effectiveActiveVersion
+    ? versions.find((v) => v.status === "ACTIVE") ||
+      selectedMaster?.versions?.find((v) => v.status === "ACTIVE") ||
+      null
+    : null;
+  const nonEffectiveState = nonEffectiveActiveVersion ? getVersionEffectiveness(nonEffectiveActiveVersion) : null;
+  const effectiveActiveMastersCount = rateCards.filter((m) =>
+    (m.versions || []).some((v) => getVersionEffectiveness(v) === "EFFECTIVE")
+  ).length;
 
   return (
     <div className="flex flex-col h-full gap-4 w-full">
@@ -353,14 +370,18 @@ export default function CostConfigurationPage() {
         <div>
           <h1 className="text-xl font-bold text-primary">PC-2A Commercial Cost Configuration</h1>
           <div className="flex flex-wrap items-center gap-2 mt-1">
-            {activeVersion ? (
-              <Badge variant="success">ACTIVE v{activeVersion.versionNumber}</Badge>
+            {effectiveActiveVersion ? (
+              <Badge variant="success">ACTIVE v{effectiveActiveVersion.versionNumber}</Badge>
+            ) : nonEffectiveActiveVersion ? (
+              <Badge variant={nonEffectiveState === "SCHEDULED" ? "warning" : "error"}>
+                {nonEffectiveState} v{nonEffectiveActiveVersion.versionNumber}
+              </Badge>
             ) : latestVersion ? (
               <Badge variant={statusBadgeVariant(latestVersion.status)}>
                 {latestVersion.status} v{latestVersion.versionNumber}
               </Badge>
-            ) : activeMastersCount > 0 ? (
-              <Badge variant="warning">SELECTED MASTER HAS NO VERSIONS ({activeMastersCount} ACTIVE IN SCOPE)</Badge>
+            ) : effectiveActiveMastersCount > 0 ? (
+              <Badge variant="warning">SELECTED MASTER HAS NO VERSIONS ({effectiveActiveMastersCount} ACTIVE IN SCOPE)</Badge>
             ) : (
               <Badge variant="neutral">NO ACTIVE RATE CARD</Badge>
             )}
@@ -422,7 +443,9 @@ export default function CostConfigurationPage() {
                   </div>
                 ) : (
                   rateCards.map((mc) => {
-                    const activeVer = mc.versions?.find((v) => v.status === "ACTIVE");
+                    const effectiveVer = mc.versions?.find((v) => getVersionEffectiveness(v) === "EFFECTIVE");
+                    const nonEffectiveVer = !effectiveVer ? mc.versions?.find((v) => v.status === "ACTIVE") : undefined;
+                    const nonEffState = nonEffectiveVer ? getVersionEffectiveness(nonEffectiveVer) : null;
                     const latest = mc.versions?.[0];
                     const isSelected = selectedMaster?.id === mc.id;
                     return (
@@ -438,8 +461,12 @@ export default function CostConfigurationPage() {
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-bold text-sm text-on-surface">{mc.code}</span>
-                          {activeVer ? (
-                            <Badge variant="success">ACTIVE v{activeVer.versionNumber}</Badge>
+                          {effectiveVer ? (
+                            <Badge variant="success">ACTIVE v{effectiveVer.versionNumber}</Badge>
+                          ) : nonEffectiveVer ? (
+                            <Badge variant={nonEffState === "SCHEDULED" ? "warning" : "error"}>
+                              {nonEffState} v{nonEffectiveVer.versionNumber}
+                            </Badge>
                           ) : latest ? (
                             <Badge variant={statusBadgeVariant(latest.status)}>{latest.status} v{latest.versionNumber}</Badge>
                           ) : (

@@ -49,7 +49,7 @@ export async function GET(
       (prisma as any)[tbl.master].count({ where }),
       (prisma as any)[tbl.master].findMany({
         where,
-        include: { versions: { orderBy: { versionNumber: "desc" }, take: 10 } },
+        include: { versions: { orderBy: { versionNumber: "desc" } } },
         skip: (page - 1) * limit,
         take: limit,
         orderBy: { createdAt: "desc" },

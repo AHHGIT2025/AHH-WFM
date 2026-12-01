@@ -286,6 +286,16 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
     );
     expect(resCrossPatch.status).toBe(403);
 
+    mockedGetSession.mockResolvedValueOnce(creatorSession);
+    const resCrossResolve = await resolveEffective(
+      new Request("http://localhost:3100/api/v1/settings/commercial-contract/cost-configurations/effective-resolution", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entityType: "RATECARD", masterId: RC_MASTER_C, effectiveDate: "2026-06-01T00:00:00Z" }),
+      })
+    );
+    expect(resCrossResolve.status).toBe(403);
+
     // 3. ADMIN can resolve effective version across companies
     mockedGetSession.mockResolvedValueOnce(adminSession);
     const resAdminEff = await resolveEffective(
@@ -308,5 +318,165 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       effectiveDate: new Date("2026-06-01T00:00:00Z"),
     });
     expect(calc.costConfigVersionId).toBe(RC_VER_A_ACTIVE);
+  });
+
+  test("Edge Cases (Step 1): >10 versions preserves older ACTIVE v1; multi-master selection works; expired & future-dated ACTIVE rate cards are NOT treated as effective", async () => {
+    const RC_MASTER_12 = crypto.randomUUID();
+    const RC_MASTER_EMPTY = crypto.randomUUID();
+    const COMP_DATE_ISO = `COMP-DT-${RUN}`;
+    const OPP_DATE_ID = `OPP-DT-${RUN}`;
+    const SURVEY_DATE_ID = `SURV-DT-${RUN}`;
+    const RC_MASTER_EXPIRED = crypto.randomUUID();
+    const RC_MASTER_FUTURE = crypto.randomUUID();
+    const RC_VER_12_ACTIVE = `RCV-12-V1-${RUN}`;
+    const RC_VER_EXPIRED = `RCV-EXP-${RUN}`;
+    const RC_VER_FUTURE = `RCV-FUT-${RUN}`;
+    const extraVersionIds: string[] = [RC_VER_12_ACTIVE, RC_VER_EXPIRED, RC_VER_FUTURE];
+
+    try {
+      await prisma.company.create({
+        data: { id: COMP_DATE_ISO, companyCode: `R4DT-${RUN}`, companyName: `R4 Date Isolation ${RUN}` },
+      });
+      await prisma.preContractCase.create({
+        data: { id: OPP_DATE_ID, title: `R4 Date Opp ${RUN}`, companyId: COMP_DATE_ISO, operationType: "SECURITY_GUARDING", lifecycle: "DRAFT", businessOutcome: "OPEN", createdBy: ADMIN_ID },
+      });
+      await prisma.preContractSurvey.create({
+        data: { id: SURVEY_DATE_ID, caseId: OPP_DATE_ID, companyId: COMP_DATE_ISO, lifecycle: "COMPLETED", operationType: "SECURITY_GUARDING", conductedBy: ADMIN_ID },
+      });
+
+      await (prisma as any).costRateCardMaster.createMany({
+        data: [
+          { id: RC_MASTER_EMPTY, code: `RC-EMPTY-${RUN}`, name: "R4 Empty Master", currency: "QAR", companyId: COMP_B, createdBy: UAT_CREATOR_ID },
+          { id: RC_MASTER_12, code: `RC-12VER-${RUN}`, name: "R4 12-Version Master", currency: "QAR", companyId: COMP_B, createdBy: UAT_CREATOR_ID },
+          { id: RC_MASTER_EXPIRED, code: `RC-EXP-${RUN}`, name: "R4 Expired Master", currency: "QAR", companyId: COMP_DATE_ISO, createdBy: ADMIN_ID },
+          { id: RC_MASTER_FUTURE, code: `RC-FUT-${RUN}`, name: "R4 Future Master", currency: "QAR", companyId: COMP_DATE_ISO, createdBy: ADMIN_ID },
+        ],
+      });
+
+      // 12 versions on RC_MASTER_12: v1 is ACTIVE & effective; v2..v12 are REJECTED/DRAFT
+      const twelveVersions: any[] = [
+        {
+          id: RC_VER_12_ACTIVE,
+          masterId: RC_MASTER_12,
+          versionNumber: 1,
+          status: "ACTIVE",
+          effectiveFrom: new Date("2026-01-01T00:00:00Z"),
+          effectiveTo: null,
+          ratesJson: { BASIC_PAY: 1700, ALLOWANCES: 350 },
+          createdBy: UAT_CREATOR_ID,
+          approvedBy: CHECKER_ID,
+        },
+      ];
+      for (let v = 2; v <= 12; v++) {
+        const vid = `RCV-12-V${v}-${RUN}`;
+        extraVersionIds.push(vid);
+        twelveVersions.push({
+          id: vid,
+          masterId: RC_MASTER_12,
+          versionNumber: v,
+          status: v === 12 ? "DRAFT" : "REJECTED",
+          effectiveFrom: new Date("2026-01-01T00:00:00Z"),
+          effectiveTo: null,
+          ratesJson: { BASIC_PAY: 1700 + v * 10, ALLOWANCES: 350 },
+          createdBy: UAT_CREATOR_ID,
+          approvedBy: null,
+        });
+      }
+
+      await (prisma as any).costRateCardVersion.createMany({
+        data: [
+          ...twelveVersions,
+          {
+            id: RC_VER_EXPIRED,
+            masterId: RC_MASTER_EXPIRED,
+            versionNumber: 1,
+            status: "ACTIVE",
+            effectiveFrom: new Date("2025-01-01T00:00:00Z"),
+            effectiveTo: new Date("2025-12-31T00:00:00Z"),
+            ratesJson: { BASIC_PAY: 1100, ALLOWANCES: 100 },
+            createdBy: ADMIN_ID,
+            approvedBy: CHECKER_ID,
+          },
+          {
+            id: RC_VER_FUTURE,
+            masterId: RC_MASTER_FUTURE,
+            versionNumber: 1,
+            status: "ACTIVE",
+            effectiveFrom: new Date("2028-01-01T00:00:00Z"),
+            effectiveTo: null,
+            ratesJson: { BASIC_PAY: 2500, ALLOWANCES: 500 },
+            createdBy: ADMIN_ID,
+            approvedBy: CHECKER_ID,
+          },
+        ],
+      });
+
+      // Scenario 1 & 2: Listing returns all authorized masters across COMP_A & COMP_B, including v1 ACTIVE on 12-version master
+      mockedGetSession.mockResolvedValueOnce(creatorSession);
+      const resList = await getCostConfigs(
+        new Request("http://localhost:3100/api/v1/settings/commercial-contract/cost-configurations/rate-cards?limit=100"),
+        { params: { entityType: "rate-cards" } }
+      );
+      expect(resList.status).toBe(200);
+      const listData = (await resList.json()).data || [];
+      const m12 = listData.find((m: any) => m.id === RC_MASTER_12);
+      const mEmpty = listData.find((m: any) => m.id === RC_MASTER_EMPTY);
+      const mA = listData.find((m: any) => m.id === RC_MASTER_A);
+      expect(m12).toBeTruthy();
+      expect(mEmpty).toBeTruthy();
+      expect(mA).toBeTruthy();
+      expect(m12.versions.length).toBe(12);
+      expect(m12.versions.some((v: any) => v.id === RC_VER_12_ACTIVE && v.status === "ACTIVE")).toBe(true);
+      expect(mEmpty.versions.length).toBe(0);
+
+      // Effective resolution resolves v1 on 12-version master
+      mockedGetSession.mockResolvedValueOnce(creatorSession);
+      const res12Eff = await resolveEffective(
+        new Request("http://localhost:3100/api/v1/settings/commercial-contract/cost-configurations/effective-resolution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entityType: "RATECARD", masterId: RC_MASTER_12, effectiveDate: "2026-06-01T00:00:00Z" }),
+        })
+      );
+      expect(res12Eff.status).toBe(200);
+      expect((await res12Eff.json()).data.id).toBe(RC_VER_12_ACTIVE);
+
+      // Scenario 3: Expired and future-dated ACTIVE rate cards MUST NOT resolve as effective
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resExpired = await resolveEffective(
+        new Request("http://localhost:3100/api/v1/settings/commercial-contract/cost-configurations/effective-resolution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entityType: "RATECARD", masterId: RC_MASTER_EXPIRED, effectiveDate: "2026-06-01T00:00:00Z" }),
+        })
+      );
+      expect(resExpired.status).toBe(404);
+
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resFuture = await resolveEffective(
+        new Request("http://localhost:3100/api/v1/settings/commercial-contract/cost-configurations/effective-resolution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entityType: "RATECARD", masterId: RC_MASTER_FUTURE, effectiveDate: "2026-06-01T00:00:00Z" }),
+        })
+      );
+      expect(resFuture.status).toBe(404);
+
+      const calcDateIso = await calculateCostingEstimate({
+        caseId: OPP_DATE_ID,
+        surveyId: SURVEY_DATE_ID,
+        companyId: COMP_DATE_ISO,
+        operationType: "SECURITY_GUARDING",
+        effectiveDate: new Date("2026-06-01T00:00:00Z"),
+      });
+      expect(calcDateIso.costConfigVersionId).not.toBe(RC_VER_EXPIRED);
+      expect(calcDateIso.costConfigVersionId).not.toBe(RC_VER_FUTURE);
+    } finally {
+      await (prisma as any).costRateCardVersion.deleteMany({ where: { id: { in: extraVersionIds } } }).catch(() => {});
+      await (prisma as any).costRateCardMaster.deleteMany({ where: { id: { in: [RC_MASTER_12, RC_MASTER_EMPTY, RC_MASTER_EXPIRED, RC_MASTER_FUTURE] } } }).catch(() => {});
+      await prisma.preContractSurvey.deleteMany({ where: { id: SURVEY_DATE_ID } }).catch(() => {});
+      await prisma.preContractCase.deleteMany({ where: { id: OPP_DATE_ID } }).catch(() => {});
+      await prisma.company.deleteMany({ where: { id: COMP_DATE_ISO } }).catch(() => {});
+    }
   });
 });
