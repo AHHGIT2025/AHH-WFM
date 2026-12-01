@@ -4,7 +4,16 @@ import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import { Card, Badge, Button, Input } from "@ahh-wfm/ui/src";
+import { hasPermission, isAdminUser } from "../../../lib/permissions";
 import CommercialActivityFeedPanel from "../../../components/commercial/CommercialActivityFeedPanel";
+
+interface CompanyOption {
+  id: string;
+  companyCode?: string;
+  companyName?: string;
+  name?: string;
+  isActive?: boolean;
+}
 
 interface ProspectClient {
   id: string;
@@ -38,6 +47,9 @@ export default function CrmEnquiriesPage() {
 
   // New Client Form Modal
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>("");
+  const [companyOptions, setCompanyOptions] = useState<CompanyOption[]>([]);
+  const [companiesLoading, setCompaniesLoading] = useState<boolean>(false);
   const [formData, setFormData] = useState({
     name: "",
     contactPersonName: "",
@@ -49,6 +61,41 @@ export default function CrmEnquiriesPage() {
   });
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
+
+  const requiresExplicitCompany = Boolean(
+    user &&
+      (isAdminUser(user) ||
+        hasPermission(user, "manpower.admin.full_access") ||
+        hasPermission(user, "commercial.commandCenter.crossCompany"))
+  );
+
+  useEffect(() => {
+    if (!showCreateModal || !requiresExplicitCompany) return;
+    let cancelled = false;
+    setCompaniesLoading(true);
+    fetch("/api/v1/masters/companies")
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("Failed to load Company Master"))))
+      .then((json) => {
+        if (cancelled) return;
+        const rows: CompanyOption[] = Array.isArray(json)
+          ? json
+          : Array.isArray(json?.data)
+            ? json.data
+            : Array.isArray(json?.records)
+              ? json.records
+              : [];
+        setCompanyOptions(rows.filter((c) => c && c.id && c.isActive !== false));
+      })
+      .catch(() => {
+        if (!cancelled) setCompanyOptions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCompaniesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showCreateModal, requiresExplicitCompany]);
 
   const fetchProspects = useCallback(async () => {
     setLoading(true);
@@ -80,20 +127,32 @@ export default function CrmEnquiriesPage() {
   const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) return;
+    if (requiresExplicitCompany && !selectedCompanyId) {
+      setAlertMessage("Error: Please select an owning Company before registering a prospective client.");
+      return;
+    }
 
     setSubmitting(true);
     setAlertMessage(null);
     try {
+      const payload: Record<string, any> = { ...formData };
+      if (requiresExplicitCompany) {
+        payload.companyId = selectedCompanyId;
+      } else if (user?.companyId) {
+        payload.companyId = user.companyId;
+      }
+
       const res = await fetch("/api/v1/commercial/crm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData)
+        body: JSON.stringify(payload)
       });
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to create prospect client");
 
       setAlertMessage(data.duplicateCheckAlert || "Prospect client registered successfully.");
+      setSelectedCompanyId("");
       setFormData({
         name: "",
         contactPersonName: "",
@@ -338,6 +397,32 @@ export default function CrmEnquiriesPage() {
             )}
 
             <form onSubmit={handleCreateClient} className="space-y-3">
+              {requiresExplicitCompany && (
+                <div>
+                  <label className="block text-[11px] font-bold text-on-surface-variant mb-1">Owning Company *</label>
+                  <select
+                    aria-label="Owning Company"
+                    required
+                    value={selectedCompanyId}
+                    onChange={(e) => {
+                      setSelectedCompanyId(e.target.value);
+                      setAlertMessage(null);
+                    }}
+                    disabled={companiesLoading}
+                    className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-1.5 text-xs text-on-surface focus:outline-none"
+                  >
+                    <option value="">
+                      {companiesLoading ? "Loading companies..." : "-- Select Owning Company (Required) --"}
+                    </option>
+                    {companyOptions.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.companyCode ? `${c.companyCode} — ${c.companyName || c.name || c.id}` : c.companyName || c.name || c.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="block text-[11px] font-bold text-on-surface-variant mb-1">Company Name *</label>
                 <Input
@@ -423,7 +508,7 @@ export default function CrmEnquiriesPage() {
                 <Button variant="ghost" size="sm" type="button" onClick={() => setShowCreateModal(false)}>
                   Cancel
                 </Button>
-                <Button variant="primary" size="sm" type="submit" disabled={submitting}>
+                <Button variant="primary" size="sm" type="submit" disabled={submitting || (requiresExplicitCompany && !selectedCompanyId)}>
                   {submitting ? "Checking & Registering..." : "Submit & Check Duplicates"}
                 </Button>
               </div>

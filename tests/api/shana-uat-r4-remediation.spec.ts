@@ -23,6 +23,10 @@ import {
 } from "../../apps/web/app/api/v1/settings/commercial-contract/cost-configurations/[entityType]/[id]/versions/[versionId]/route";
 import { POST as resolveEffective } from "../../apps/web/app/api/v1/settings/commercial-contract/cost-configurations/effective-resolution/route";
 import { calculateCostingEstimate } from "../../apps/web/lib/precontract-costing";
+import {
+  executeOwnershipRemediation,
+  OwnershipManifest,
+} from "../../apps/web/lib/server/uat-r4-ownership-runner";
 
 jest.mock("next-auth/next", () => ({
   getServerSession: jest.fn(),
@@ -783,6 +787,279 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       if (createdProspectIds.length > 0) {
         await prisma.preContractProspectClient.deleteMany({ where: { id: { in: createdProspectIds } } }).catch(() => {});
       }
+    }
+  });
+
+  test("Task B Integration: UAT-002 creates within AHH (201), blocked cross-company (403), and blocked on FM scope (403)", async () => {
+    const uat002Session = {
+      user: {
+        id: `UAT-002-${RUN}`,
+        employeeId: `UAT-002-${RUN}`,
+        role: "COMMERCIAL_CREATOR",
+        companyId: COMP_A,
+        permissions: [
+          "commercial.opportunities.view",
+          "commercial.opportunities.manage",
+          "commercial.crm.view",
+          "commercial.crm.manage",
+        ],
+        operationAccess: {
+          allowedSecurityGuarding: true,
+          allowedFacilityManagement: false,
+        },
+      },
+    };
+    const createdOppIds: string[] = [];
+    const createdProspectIds: string[] = [];
+
+    try {
+      // 4. UAT-002 creates Prospect & Opportunity within AHH (COMP_A) -> 201
+      mockedGetSession.mockResolvedValueOnce(uat002Session);
+      const resUatProspect = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `UAT002 AHH Prospect ${RUN}`,
+            companyId: COMP_A,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resUatProspect.status).toBe(201);
+      const uatProspectBody = await resUatProspect.json();
+      expect(uatProspectBody.prospect?.companyId).toBe(COMP_A);
+      if (uatProspectBody.prospect?.id) createdProspectIds.push(uatProspectBody.prospect.id);
+
+      mockedGetSession.mockResolvedValueOnce(uat002Session);
+      const resUatOpp = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `UAT002 AHH Opp ${RUN}`,
+            companyId: COMP_A,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resUatOpp.status).toBe(201);
+      const uatOppBody = await resUatOpp.json();
+      expect(uatOppBody.case?.companyId).toBe(COMP_A);
+      if (uatOppBody.case?.id) createdOppIds.push(uatOppBody.case.id);
+
+      // 5. UAT-002 attempts cross-company creation (COMP_C) -> 403
+      mockedGetSession.mockResolvedValueOnce(uat002Session);
+      const resCrossProspect = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `UAT002 Cross-Comp Prospect ${RUN}`,
+            companyId: COMP_C,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resCrossProspect.status).toBe(403);
+
+      mockedGetSession.mockResolvedValueOnce(uat002Session);
+      const resCrossOpp = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `UAT002 Cross-Comp Opp ${RUN}`,
+            companyId: COMP_C,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resCrossOpp.status).toBe(403);
+
+      // 6. SG/FM isolation intact: UAT-002 attempting FM creation -> 403
+      mockedGetSession.mockResolvedValueOnce(uat002Session);
+      const resFmOpp = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `UAT002 FM Blocked Opp ${RUN}`,
+            companyId: COMP_A,
+            operationType: "FACILITY_MANAGEMENT",
+          }),
+        })
+      );
+      expect(resFmOpp.status).toBe(403);
+    } finally {
+      if (createdOppIds.length > 0) {
+        await prisma.preContractCase.deleteMany({ where: { id: { in: createdOppIds } } }).catch(() => {});
+      }
+      if (createdProspectIds.length > 0) {
+        await prisma.preContractProspectClient.deleteMany({ where: { id: { in: createdProspectIds } } }).catch(() => {});
+      }
+    }
+  });
+
+  test("Task C Ownership Recovery Runner (ahh_wfm_jest): exact 15-record manifest, missing approval rejection, optimistic concurrency, forced rollback, parent+child audit logs, and repeated execution rejection", async () => {
+    const prospectIds = Array.from({ length: 4 }, (_, i) => `R4-REC-P${i + 1}-${RUN}`);
+    const oppIds = Array.from({ length: 11 }, (_, i) => `R4-REC-O${i + 1}-${RUN}`);
+    const childSurveyId = `R4-REC-S1-${RUN}`;
+    const approvalRef = `CIO-TEST-${RUN}`;
+    const fakeSha256 = "a".repeat(64);
+
+    try {
+      await prisma.preContractProspectClient.createMany({
+        data: prospectIds.map((id, i) => ({
+          id,
+          name: `Recovery Prospect ${i + 1} ${RUN}`,
+          companyId: null,
+          operationType: "SECURITY_GUARDING",
+          duplicateCheckStatus: i < 2 ? "CLEARED" : "MATCH_FOUND",
+          isActive: true,
+        })),
+      });
+
+      await prisma.preContractCase.createMany({
+        data: oppIds.map((id, i) => ({
+          id,
+          title: `Recovery Opp ${i + 1} ${RUN}`,
+          companyId: null,
+          operationType: "SECURITY_GUARDING",
+          lifecycle: "DRAFT",
+          businessOutcome: "OPEN",
+          prospectClientId: i < 2 ? prospectIds[0] : prospectIds[2],
+          createdBy: UAT_CREATOR_ID,
+        })),
+      });
+
+      await prisma.preContractSurvey.create({
+        data: {
+          id: childSurveyId,
+          caseId: oppIds[0],
+          companyId: null,
+          lifecycle: "COMPLETED",
+          operationType: "SECURITY_GUARDING",
+          conductedBy: UAT_CREATOR_ID,
+        },
+      });
+
+      const fetchedProspects = await prisma.preContractProspectClient.findMany({
+        where: { id: { in: prospectIds } },
+        select: { id: true, updatedAt: true },
+      });
+      const fetchedOpps = await prisma.preContractCase.findMany({
+        where: { id: { in: oppIds } },
+        select: { id: true, updatedAt: true },
+      });
+      const fetchedSurvey = await prisma.preContractSurvey.findUniqueOrThrow({
+        where: { id: childSurveyId },
+        select: { id: true, caseId: true, updatedAt: true },
+      });
+
+      const validManifest: OwnershipManifest = {
+        approvalRef,
+        approvedByUserId: ADMIN_ID,
+        backupFilePath: "D:\\Apps\\AHH-WFM\\backups\\mock-verified.sql",
+        backupSha256: fakeSha256,
+        prospects: fetchedProspects.map((p) => ({
+          id: p.id,
+          expectedOldCompanyId: null,
+          expectedUpdatedAt: p.updatedAt.toISOString(),
+          approvedCompanyId: COMP_A,
+          approver: "CIO-APPROVED",
+        })),
+        opportunities: fetchedOpps.map((o) => ({
+          id: o.id,
+          expectedOldCompanyId: null,
+          expectedUpdatedAt: o.updatedAt.toISOString(),
+          approvedCompanyId: COMP_A,
+          approver: "CIO-APPROVED",
+        })),
+        childRecords: [
+          {
+            table: "PreContractSurvey",
+            id: fetchedSurvey.id,
+            caseId: fetchedSurvey.caseId,
+            expectedOldCompanyId: null,
+            expectedUpdatedAt: fetchedSurvey.updatedAt.toISOString(),
+            approvedCompanyId: COMP_A,
+            approver: "CIO-APPROVED",
+          },
+        ],
+      };
+
+      // 1. Exact 15-record manifest validation (3 prospects rejected)
+      await expect(
+        executeOwnershipRemediation(prisma, {
+          ...validManifest,
+          prospects: validManifest.prospects.slice(0, 3),
+        })
+      ).rejects.toThrow(/MANIFEST_INVALID: Expected exactly 4 prospect entries/);
+
+      // 2. Missing business approval / placeholder rejection
+      await expect(
+        executeOwnershipRemediation(prisma, {
+          ...validManifest,
+          prospects: validManifest.prospects.map((p, i) =>
+            i === 0 ? { ...p, approvedCompanyId: "<PENDING_BUSINESS_APPROVAL>" } : p
+          ),
+        })
+      ).rejects.toThrow(/MANIFEST_INVALID:.*unapproved placeholder/);
+
+      // 3. Optimistic concurrency check (stale updatedAt aborts cleanly)
+      await expect(
+        executeOwnershipRemediation(prisma, {
+          ...validManifest,
+          opportunities: validManifest.opportunities.map((o, i) =>
+            i === 0 ? { ...o, expectedUpdatedAt: new Date(Date.now() - 60000).toISOString() } : o
+          ),
+        })
+      ).rejects.toThrow(/CONCURRENCY_CONFLICT/);
+
+      // 4. Forced mid-transaction failure rolls back ALL parent, child, and audit mutations
+      await expect(
+        executeOwnershipRemediation(prisma, validManifest, { injectFailureAfterUpdates: true })
+      ).rejects.toThrow(/INJECTED_ROLLBACK_TEST_FAILURE/);
+
+      const nullOppsAfterRollback = await prisma.preContractCase.count({
+        where: { id: { in: oppIds }, companyId: null },
+      });
+      const nullProspectsAfterRollback = await prisma.preContractProspectClient.count({
+        where: { id: { in: prospectIds }, companyId: null },
+      });
+      const auditCountAfterRollback = await prisma.userActivityLog.count({
+        where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] }, action: "UAT_R4_OWNERSHIP_REMEDIATION" },
+      });
+      expect(nullOppsAfterRollback).toBe(11);
+      expect(nullProspectsAfterRollback).toBe(4);
+      expect(auditCountAfterRollback).toBe(0);
+
+      // 5. Approved transactional execution commits 4 prospects + 11 opportunities + 1 child survey + 16 audit logs
+      const res = await executeOwnershipRemediation(prisma, validManifest);
+      expect(res.prospectsUpdated).toBe(4);
+      expect(res.opportunitiesUpdated).toBe(11);
+      expect(res.childrenUpdated).toBe(1);
+      expect(res.auditLogsWritten).toBe(16);
+
+      const auditCountCommitted = await prisma.userActivityLog.count({
+        where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] }, action: "UAT_R4_OWNERSHIP_REMEDIATION" },
+      });
+      expect(auditCountCommitted).toBe(16);
+
+      // 6. Repeated execution safely rejected (ALREADY_ASSIGNED) with 0 additional audit logs
+      await expect(executeOwnershipRemediation(prisma, validManifest)).rejects.toThrow(/ALREADY_ASSIGNED/);
+      const auditCountAfterRepeat = await prisma.userActivityLog.count({
+        where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] }, action: "UAT_R4_OWNERSHIP_REMEDIATION" },
+      });
+      expect(auditCountAfterRepeat).toBe(16);
+    } finally {
+      await prisma.userActivityLog
+        .deleteMany({ where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] } } })
+        .catch(() => {});
+      await prisma.preContractSurvey.deleteMany({ where: { id: childSurveyId } }).catch(() => {});
+      await prisma.preContractCase.deleteMany({ where: { id: { in: oppIds } } }).catch(() => {});
+      await prisma.preContractProspectClient.deleteMany({ where: { id: { in: prospectIds } } }).catch(() => {});
     }
   });
 });

@@ -6,12 +6,22 @@ import { useSession } from "next-auth/react";
 import { Card, Badge, Button, Input } from "@ahh-wfm/ui/src";
 import { canSubmitOpportunity, canApproveOpportunity } from "../../../lib/opportunity-workflow-helpers";
 import { normalizeClientListResponse } from "../../../lib/client-list-normalizer";
+import { hasPermission, isAdminUser } from "../../../lib/permissions";
 import CommercialActivityFeedPanel from "../../../components/commercial/CommercialActivityFeedPanel";
+
+interface CompanyOption {
+  id: string;
+  companyCode?: string;
+  companyName?: string;
+  name?: string;
+  isActive?: boolean;
+}
 
 interface ProspectClient {
   id: string;
   name: string;
   crNumber: string | null;
+  companyId?: string | null;
 }
 
 interface OpportunityCase {
@@ -49,9 +59,47 @@ export default function OpportunitiesPage() {
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
   const [newTitle, setNewTitle] = useState<string>("");
   const [selectedProspectId, setSelectedProspectId] = useState<string>("");
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>("");
+  const [companyOptions, setCompanyOptions] = useState<CompanyOption[]>([]);
+  const [companiesLoading, setCompaniesLoading] = useState<boolean>(false);
   const [operationType, setOperationType] = useState<string>("SECURITY_GUARDING");
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [createError, setCreateError] = useState<string | null>(null);
+
+  const requiresExplicitCompany = Boolean(
+    user &&
+      (isAdminUser(user) ||
+        hasPermission(user, "manpower.admin.full_access") ||
+        hasPermission(user, "commercial.commandCenter.crossCompany"))
+  );
+
+  useEffect(() => {
+    if (!showCreateModal || !requiresExplicitCompany) return;
+    let cancelled = false;
+    setCompaniesLoading(true);
+    fetch("/api/v1/masters/companies")
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("Failed to load Company Master"))))
+      .then((json) => {
+        if (cancelled) return;
+        const rows: CompanyOption[] = Array.isArray(json)
+          ? json
+          : Array.isArray(json?.data)
+            ? json.data
+            : Array.isArray(json?.records)
+              ? json.records
+              : [];
+        setCompanyOptions(rows.filter((c) => c && c.id && c.isActive !== false));
+      })
+      .catch(() => {
+        if (!cancelled) setCompanyOptions([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCompaniesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showCreateModal, requiresExplicitCompany]);
 
   // Workflow Action & Detail Modal State
   const [selectedCase, setSelectedCase] = useState<OpportunityCase | null>(null);
@@ -215,18 +263,29 @@ export default function OpportunitiesPage() {
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
+    if (requiresExplicitCompany && !selectedCompanyId) {
+      setCreateError("Please select an owning Company before creating an opportunity.");
+      return;
+    }
 
     setSubmitting(true);
     setCreateError(null);
     try {
+      const payload: Record<string, any> = {
+        title: newTitle.trim(),
+        prospectClientId: selectedProspectId || null,
+        operationType,
+      };
+      if (requiresExplicitCompany) {
+        payload.companyId = selectedCompanyId;
+      } else if (user?.companyId) {
+        payload.companyId = user.companyId;
+      }
+
       const res = await fetch("/api/v1/commercial/opportunities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: newTitle.trim(),
-          prospectClientId: selectedProspectId || null,
-          operationType
-        })
+        body: JSON.stringify(payload)
       });
 
       if (!res.ok) {
@@ -236,6 +295,7 @@ export default function OpportunitiesPage() {
 
       setNewTitle("");
       setSelectedProspectId("");
+      setSelectedCompanyId("");
       setCreateError(null);
       setShowCreateModal(false);
       fetchData();
@@ -650,6 +710,33 @@ export default function OpportunitiesPage() {
                 />
               </div>
 
+              {requiresExplicitCompany && (
+                <div>
+                  <label className="block text-[11px] font-bold text-on-surface-variant mb-1">Owning Company *</label>
+                  <select
+                    aria-label="Owning Company"
+                    required
+                    value={selectedCompanyId}
+                    onChange={(e) => {
+                      setSelectedCompanyId(e.target.value);
+                      setSelectedProspectId("");
+                      setCreateError(null);
+                    }}
+                    disabled={companiesLoading}
+                    className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-1.5 text-xs text-on-surface focus:outline-none"
+                  >
+                    <option value="">
+                      {companiesLoading ? "Loading companies..." : "-- Select Owning Company (Required) --"}
+                    </option>
+                    {companyOptions.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.companyCode ? `${c.companyCode} — ${c.companyName || c.name || c.id}` : c.companyName || c.name || c.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="block text-[11px] font-bold text-on-surface-variant mb-1">Select Prospective Client</label>
                 <select
@@ -658,11 +745,13 @@ export default function OpportunitiesPage() {
                   className="w-full bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-1.5 text-xs text-on-surface focus:outline-none"
                 >
                   <option value="">-- Direct Intake (No Prospect Linked) --</option>
-                  {prospects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} {p.crNumber ? `(${p.crNumber})` : ""}
-                    </option>
-                  ))}
+                  {prospects
+                    .filter((p) => !requiresExplicitCompany || !selectedCompanyId || p.companyId === selectedCompanyId)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.crNumber ? `(${p.crNumber})` : ""}
+                      </option>
+                    ))}
                 </select>
               </div>
 
@@ -682,7 +771,7 @@ export default function OpportunitiesPage() {
                 <Button variant="ghost" size="sm" type="button" onClick={() => { setShowCreateModal(false); setCreateError(null); setSubmitting(false); }}>
                   Cancel
                 </Button>
-                <Button variant="primary" size="sm" type="submit" disabled={submitting}>
+                <Button variant="primary" size="sm" type="submit" disabled={submitting || (requiresExplicitCompany && !selectedCompanyId)}>
                   {submitting ? "Creating..." : "Create Deal Opportunity"}
                 </Button>
               </div>
