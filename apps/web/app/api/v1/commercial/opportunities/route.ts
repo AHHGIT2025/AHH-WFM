@@ -347,6 +347,29 @@ export async function POST(request: Request) {
       } else {
         effectiveCompanyId = postSessionCompanyId || postAuthorizedCompanyIds[0];
       }
+    } else if (!requestedCompanyId) {
+      return NextResponse.json(
+        { error: "Explicit company selection (companyId) is required when creating a commercial opportunity." },
+        { status: 400 }
+      );
+    }
+
+    if (!effectiveCompanyId) {
+      return NextResponse.json(
+        { error: "Valid company ownership (companyId) is required." },
+        { status: 400 }
+      );
+    }
+
+    const companyExists = await prisma.company.findUnique({
+      where: { id: effectiveCompanyId },
+      select: { id: true },
+    });
+    if (!companyExists) {
+      return NextResponse.json(
+        { error: "Selected company does not exist." },
+        { status: 400 }
+      );
     }
     const effectiveOpType = operationType || "SECURITY_GUARDING";
 

@@ -683,4 +683,106 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       await prisma.preContractProspectClient.deleteMany({ where: { id: PROSPECT_UNASSIGNED } }).catch(() => {});
     }
   });
+
+  test("Task 4 Prevention: ADMIN/SUPER_ADMIN must supply explicit valid companyId on Prospect and Opportunity POST; NULL or nonexistent companyId rejected with 400", async () => {
+    const createdOppIds: string[] = [];
+    const createdProspectIds: string[] = [];
+
+    try {
+      // 1. ADMIN creating Opportunity without companyId -> 400 (never creates NULL-company opportunity)
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminOppNoComp = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: `Admin Missing Comp Opp ${RUN}`, operationType: "SECURITY_GUARDING" }),
+        })
+      );
+      expect(resAdminOppNoComp.status).toBe(400);
+
+      // 2. ADMIN creating Opportunity with nonexistent companyId -> 400 (prevents orphan company ref)
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminOppBadComp = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `Admin Orphan Comp Opp ${RUN}`,
+            companyId: "COMP-NONEXISTENT-9999",
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resAdminOppBadComp.status).toBe(400);
+
+      // 3. ADMIN creating Opportunity with explicit valid companyId -> 201 with exact companyId
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminOppValid = await createOpportunity(
+        new Request("http://localhost:3100/api/v1/commercial/opportunities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `Admin Explicit Comp Opp ${RUN}`,
+            companyId: COMP_A,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resAdminOppValid.status).toBe(201);
+      const oppValidBody = await resAdminOppValid.json();
+      expect(oppValidBody.case?.companyId).toBe(COMP_A);
+      if (oppValidBody.case?.id) createdOppIds.push(oppValidBody.case.id);
+
+      // 4. ADMIN creating CRM Prospect without companyId -> 400
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminProspectNoComp = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: `Admin Missing Comp Prospect ${RUN}`, operationType: "SECURITY_GUARDING" }),
+        })
+      );
+      expect(resAdminProspectNoComp.status).toBe(400);
+
+      // 5. ADMIN creating CRM Prospect with nonexistent companyId -> 400
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminProspectBadComp = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `Admin Orphan Comp Prospect ${RUN}`,
+            companyId: "COMP-NONEXISTENT-9999",
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resAdminProspectBadComp.status).toBe(400);
+
+      // 6. ADMIN creating CRM Prospect with explicit valid companyId -> 201 with exact companyId
+      mockedGetSession.mockResolvedValueOnce(adminSession);
+      const resAdminProspectValid = await createCrmProspect(
+        new Request("http://localhost:3100/api/v1/commercial/crm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `Admin Explicit Comp Prospect ${RUN}`,
+            companyId: COMP_A,
+            operationType: "SECURITY_GUARDING",
+          }),
+        })
+      );
+      expect(resAdminProspectValid.status).toBe(201);
+      const prospectValidBody = await resAdminProspectValid.json();
+      expect(prospectValidBody.prospect?.companyId).toBe(COMP_A);
+      if (prospectValidBody.prospect?.id) createdProspectIds.push(prospectValidBody.prospect.id);
+    } finally {
+      if (createdOppIds.length > 0) {
+        await prisma.preContractCase.deleteMany({ where: { id: { in: createdOppIds } } }).catch(() => {});
+      }
+      if (createdProspectIds.length > 0) {
+        await prisma.preContractProspectClient.deleteMany({ where: { id: { in: createdProspectIds } } }).catch(() => {});
+      }
+    }
+  });
 });
