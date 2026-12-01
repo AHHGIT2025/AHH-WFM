@@ -1,4 +1,7 @@
 import crypto from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import { getServerSession } from "next-auth/next";
 import { prisma } from "@ahh-wfm/database";
 import { GET as getClientOptions } from "../../apps/web/app/api/v1/commercial/opportunities/client-options/route";
@@ -901,12 +904,19 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
     }
   });
 
-  test("Task C Ownership Recovery Runner (ahh_wfm_jest): exact 15-record manifest, missing approval rejection, optimistic concurrency, forced rollback, parent+child audit logs, and repeated execution rejection", async () => {
+  test("Task C Ownership Recovery Runner (ahh_wfm_jest): exact ID allowlist, fake backup rejected, wrong DB rejected, missing child mapping rejected, forced rollback, approved commit + audits, repeated execution rejected, FM-1A OBSERVE preserved", async () => {
     const prospectIds = Array.from({ length: 4 }, (_, i) => `R4-REC-P${i + 1}-${RUN}`);
     const oppIds = Array.from({ length: 11 }, (_, i) => `R4-REC-O${i + 1}-${RUN}`);
     const childSurveyId = `R4-REC-S1-${RUN}`;
     const approvalRef = `CIO-TEST-${RUN}`;
-    const fakeSha256 = "a".repeat(64);
+    const tmpBackupPath = path.join(os.tmpdir(), `ahh-wfm-r4-test-backup-${RUN}.sql`);
+    const dumpContent = `-- MySQL dump 10.13\n-- Test backup fixture\n-- Dump completed on 2026-12-01 12:00:00\n`;
+    fs.writeFileSync(tmpBackupPath, dumpContent, "utf8");
+    const validSha256 = crypto.createHash("sha256").update(Buffer.from(dumpContent, "utf8")).digest("hex");
+    const testOpts = {
+      allowedDatabases: ["ahh_wfm_jest"] as const,
+      testAllowlistOverride: { prospectIds, opportunityIds: oppIds },
+    };
 
     try {
       await prisma.preContractProspectClient.createMany({
@@ -958,10 +968,12 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       });
 
       const validManifest: OwnershipManifest = {
+        targetDatabase: "ahh_wfm_jest",
         approvalRef,
+        approvalDate: "2026-12-01",
         approvedByUserId: ADMIN_ID,
-        backupFilePath: "D:\\Apps\\AHH-WFM\\backups\\mock-verified.sql",
-        backupSha256: fakeSha256,
+        backupFilePath: tmpBackupPath,
+        backupSha256: validSha256,
         prospects: fetchedProspects.map((p) => ({
           id: p.id,
           expectedOldCompanyId: null,
@@ -989,37 +1001,86 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
         ],
       };
 
-      // 1. Exact 15-record manifest validation (3 prospects rejected)
+      // 1. Default exact 4+11 UAT ID allowlist enforcement (substituted synthetic IDs rejected when no test override)
       await expect(
-        executeOwnershipRemediation(prisma, {
-          ...validManifest,
-          prospects: validManifest.prospects.slice(0, 3),
-        })
-      ).rejects.toThrow(/MANIFEST_INVALID: Expected exactly 4 prospect entries/);
+        executeOwnershipRemediation(prisma, validManifest, { allowedDatabases: ["ahh_wfm_jest"] })
+      ).rejects.toThrow(/ALLOWLIST_VIOLATION/);
 
-      // 2. Missing business approval / placeholder rejection
+      // 1b. Missing / extra / duplicate IDs rejected under allowlist
       await expect(
-        executeOwnershipRemediation(prisma, {
-          ...validManifest,
-          prospects: validManifest.prospects.map((p, i) =>
-            i === 0 ? { ...p, approvedCompanyId: "<PENDING_BUSINESS_APPROVAL>" } : p
-          ),
-        })
+        executeOwnershipRemediation(
+          prisma,
+          { ...validManifest, prospects: validManifest.prospects.slice(0, 3) },
+          testOpts
+        )
+      ).rejects.toThrow(/ALLOWLIST_VIOLATION/);
+
+      // 2. Fake / missing / mismatched backup file rejected
+      await expect(
+        executeOwnershipRemediation(
+          prisma,
+          { ...validManifest, backupFilePath: "D:\\nonexistent\\fake-backup.sql" },
+          testOpts
+        )
+      ).rejects.toThrow(/BACKUP_VERIFICATION_FAILED/);
+
+      await expect(
+        executeOwnershipRemediation(
+          prisma,
+          { ...validManifest, backupSha256: "b".repeat(64) },
+          testOpts
+        )
+      ).rejects.toThrow(/BACKUP_VERIFICATION_FAILED: SHA-256 mismatch/);
+
+      // 3. Incorrect / production database target rejected
+      await expect(
+        executeOwnershipRemediation(
+          prisma,
+          { ...validManifest, targetDatabase: "ahh_wfm_prod" },
+          testOpts
+        )
+      ).rejects.toThrow(/DATABASE_IDENTITY_FAILED/);
+
+      await expect(
+        executeOwnershipRemediation(prisma, { ...validManifest, targetDatabase: "ahh_wfm_dev" })
+      ).rejects.toThrow(/ALLOWLIST_VIOLATION|DATABASE_IDENTITY_FAILED/);
+
+      // 4. Missing business approval / placeholder rejection
+      await expect(
+        executeOwnershipRemediation(
+          prisma,
+          {
+            ...validManifest,
+            prospects: validManifest.prospects.map((p, i) =>
+              i === 0 ? { ...p, approvedCompanyId: "<PENDING_BUSINESS_APPROVAL>" } : p
+            ),
+          },
+          testOpts
+        )
       ).rejects.toThrow(/MANIFEST_INVALID:.*unapproved placeholder/);
 
-      // 3. Optimistic concurrency check (stale updatedAt aborts cleanly)
+      // 5. Missing dependent child mapping rejected (unlisted NULL-company survey exists on oppIds[0])
       await expect(
-        executeOwnershipRemediation(prisma, {
-          ...validManifest,
-          opportunities: validManifest.opportunities.map((o, i) =>
-            i === 0 ? { ...o, expectedUpdatedAt: new Date(Date.now() - 60000).toISOString() } : o
-          ),
-        })
+        executeOwnershipRemediation(prisma, { ...validManifest, childRecords: [] }, testOpts)
+      ).rejects.toThrow(/MISSING_CHILD_MAPPING/);
+
+      // 6. Optimistic concurrency check (stale updatedAt aborts cleanly)
+      await expect(
+        executeOwnershipRemediation(
+          prisma,
+          {
+            ...validManifest,
+            opportunities: validManifest.opportunities.map((o, i) =>
+              i === 0 ? { ...o, expectedUpdatedAt: new Date(Date.now() - 60000).toISOString() } : o
+            ),
+          },
+          testOpts
+        )
       ).rejects.toThrow(/CONCURRENCY_CONFLICT/);
 
-      // 4. Forced mid-transaction failure rolls back ALL parent, child, and audit mutations
+      // 7. Forced mid-transaction failure rolls back ALL parent, child, and audit mutations
       await expect(
-        executeOwnershipRemediation(prisma, validManifest, { injectFailureAfterUpdates: true })
+        executeOwnershipRemediation(prisma, validManifest, { ...testOpts, injectFailureAfterUpdates: true })
       ).rejects.toThrow(/INJECTED_ROLLBACK_TEST_FAILURE/);
 
       const nullOppsAfterRollback = await prisma.preContractCase.count({
@@ -1035,8 +1096,9 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       expect(nullProspectsAfterRollback).toBe(4);
       expect(auditCountAfterRollback).toBe(0);
 
-      // 5. Approved transactional execution commits 4 prospects + 11 opportunities + 1 child survey + 16 audit logs
-      const res = await executeOwnershipRemediation(prisma, validManifest);
+      // 8. Approved transactional execution commits 4 prospects + 11 opportunities + 1 child survey + 16 audit logs
+      const res = await executeOwnershipRemediation(prisma, validManifest, testOpts);
+      expect(res.targetDatabase).toBe("ahh_wfm_jest");
       expect(res.prospectsUpdated).toBe(4);
       expect(res.opportunitiesUpdated).toBe(11);
       expect(res.childrenUpdated).toBe(1);
@@ -1047,13 +1109,20 @@ describe("Shana UAT R4 Remediation (DEF-101, DEF-102, DEF-103, DEF-104 & PC-2A C
       });
       expect(auditCountCommitted).toBe(16);
 
-      // 6. Repeated execution safely rejected (ALREADY_ASSIGNED) with 0 additional audit logs
-      await expect(executeOwnershipRemediation(prisma, validManifest)).rejects.toThrow(/ALREADY_ASSIGNED/);
+      // 9. Repeated execution safely rejected (ALREADY_ASSIGNED) with 0 additional audit logs
+      await expect(executeOwnershipRemediation(prisma, validManifest, testOpts)).rejects.toThrow(/ALREADY_ASSIGNED/);
       const auditCountAfterRepeat = await prisma.userActivityLog.count({
         where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] }, action: "UAT_R4_OWNERSHIP_REMEDIATION" },
       });
       expect(auditCountAfterRepeat).toBe(16);
+
+      // 10. FM-1A remains OBSERVE-only (no PILOT or ENFORCE policies activated)
+      const nonObservePolicies = await (prisma as any).complianceEnforcementPolicy.count({
+        where: { stage: { not: "OBSERVE" } },
+      });
+      expect(nonObservePolicies).toBe(0);
     } finally {
+      if (fs.existsSync(tmpBackupPath)) fs.unlinkSync(tmpBackupPath);
       await prisma.userActivityLog
         .deleteMany({ where: { entityId: { in: [...prospectIds, ...oppIds, childSurveyId] } } })
         .catch(() => {});

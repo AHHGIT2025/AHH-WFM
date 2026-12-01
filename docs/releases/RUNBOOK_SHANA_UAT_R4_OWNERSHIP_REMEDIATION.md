@@ -240,7 +240,9 @@ Write-Host "  SHA256: $hash"
 
 ```json
 {
+  "targetDatabase": "ahh_wfm_dev",
   "approvalRef": "<CIO_APPROVAL_TICKET_OR_DATE>",
+  "approvalDate": "<YYYY-MM-DD>",
   "approvedByUserId": "<APPROVER_EMPLOYEE_ID>",
   "backupFilePath": "<VERIFIED_BACKUP_SQL_PATH>",
   "backupSha256": "<VERIFIED_64_CHAR_SHA256>",
