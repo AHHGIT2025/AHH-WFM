@@ -2,7 +2,7 @@
 // Resolves the ACTIVE version for a given master + effective date
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
-import { checkApiAuth, getTable, parseBody, safeError, EffectiveResolutionSchema, ENTITY_TYPE_MAP } from "@/lib/server/pc2a-shared";
+import { checkApiAuth, assertPc2aMasterCompanyAccess, getTable, parseBody, safeError, EffectiveResolutionSchema, ENTITY_TYPE_MAP } from "@/lib/server/pc2a-shared";
 
 // Map entityType string (CATEGORY etc.) back to slug (categories etc.)
 const TYPE_TO_SLUG: Record<string, string> = Object.fromEntries(
@@ -29,9 +29,8 @@ export async function POST(req: Request) {
     // Verify master exists and company isolation
     const master = await (prisma as any)[tbl.master].findUnique({ where: { id: masterId } });
     if (!master) return NextResponse.json({ success: false, error: "Master record not found" }, { status: 404 });
-    if (master.companyId && user.companyId && master.companyId !== user.companyId) {
-      return NextResponse.json({ success: false, error: "Forbidden: wrong company" }, { status: 403 });
-    }
+    const compErr = assertPc2aMasterCompanyAccess(user, master);
+    if (compErr) return compErr as any;
 
     // Find ACTIVE version where effectiveFrom <= effectiveDate < effectiveTo (null = open-ended)
     const allActives = await (prisma as any)[tbl.version].findMany({

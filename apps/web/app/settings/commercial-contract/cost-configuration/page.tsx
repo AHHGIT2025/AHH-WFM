@@ -99,7 +99,18 @@ export default function CostConfigurationPage() {
           const match = list.find((m) => m.id === prev.id);
           if (match) return match;
         }
-        return list[0] || null;
+        const now = Date.now();
+        const effectiveActiveMaster = list.find((m) =>
+          (m.versions || []).some((v) => {
+            if (v.status !== "ACTIVE") return false;
+            const from = new Date(v.effectiveFrom).getTime();
+            const to = v.effectiveTo ? new Date(v.effectiveTo).getTime() : Infinity;
+            return from <= now && now < to;
+          })
+        );
+        if (effectiveActiveMaster) return effectiveActiveMaster;
+        const anyActiveMaster = list.find((m) => (m.versions || []).some((v) => v.status === "ACTIVE"));
+        return anyActiveMaster || list[0] || null;
       });
     } catch (err: any) {
       setErrorMsg(err.message || "Error loading PC-2A rate cards.");
@@ -333,20 +344,23 @@ export default function CostConfigurationPage() {
   }
 
   const latestVersion = versions[0] || selectedMaster?.versions?.[0] || null;
-  const activeVersion = versions.find((v) => v.status === "ACTIVE") || null;
+  const activeVersion = versions.find((v) => v.status === "ACTIVE") || selectedMaster?.versions?.find((v) => v.status === "ACTIVE") || null;
+  const activeMastersCount = rateCards.filter((m) => (m.versions || []).some((v) => v.status === "ACTIVE")).length;
 
   return (
     <div className="flex flex-col h-full gap-4 w-full">
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-surface-container-lowest border border-outline-variant rounded-xl shadow-sm">
         <div>
           <h1 className="text-xl font-bold text-primary">PC-2A Commercial Cost Configuration</h1>
-          <div className="flex items-center gap-2 mt-1">
+          <div className="flex flex-wrap items-center gap-2 mt-1">
             {activeVersion ? (
               <Badge variant="success">ACTIVE v{activeVersion.versionNumber}</Badge>
             ) : latestVersion ? (
               <Badge variant={statusBadgeVariant(latestVersion.status)}>
                 {latestVersion.status} v{latestVersion.versionNumber}
               </Badge>
+            ) : activeMastersCount > 0 ? (
+              <Badge variant="warning">SELECTED MASTER HAS NO VERSIONS ({activeMastersCount} ACTIVE IN SCOPE)</Badge>
             ) : (
               <Badge variant="neutral">NO ACTIVE RATE CARD</Badge>
             )}
@@ -408,6 +422,7 @@ export default function CostConfigurationPage() {
                   </div>
                 ) : (
                   rateCards.map((mc) => {
+                    const activeVer = mc.versions?.find((v) => v.status === "ACTIVE");
                     const latest = mc.versions?.[0];
                     const isSelected = selectedMaster?.id === mc.id;
                     return (
@@ -423,7 +438,9 @@ export default function CostConfigurationPage() {
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-bold text-sm text-on-surface">{mc.code}</span>
-                          {latest ? (
+                          {activeVer ? (
+                            <Badge variant="success">ACTIVE v{activeVer.versionNumber}</Badge>
+                          ) : latest ? (
                             <Badge variant={statusBadgeVariant(latest.status)}>{latest.status} v{latest.versionNumber}</Badge>
                           ) : (
                             <Badge variant="neutral">NO VERSIONS</Badge>

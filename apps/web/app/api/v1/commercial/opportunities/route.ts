@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { checkApiAuth } from "@/lib/api-guards";
-import { hasPermission, isAdminUser } from "@/lib/permissions";
+import { getAuthorizedCompanyIds, hasPermission, isAdminUser } from "@/lib/permissions";
 import { findActiveProposalsByCostingVersionIds } from "@/lib/precontract-proposal";
 import {
   authorizeExistingClientAccess,
@@ -60,27 +60,36 @@ export async function GET(request: Request) {
     hasPermission(user, "commercial.commandCenter.crossCompany") ||
     (forProposal && hasPermission(user, "precontract.proposal.crossCompany"));
 
-  const allowedCompanyIds = Array.isArray(user?.allowedCompanyIds)
+  const topLevelAllowed = Array.isArray(user?.allowedCompanyIds)
     ? user.allowedCompanyIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
     : [];
+  const opAccessAllowed = getAuthorizedCompanyIds(user);
   const sessionCompanyId =
     typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
+  const authorizedCompanyIds = Array.from(
+    new Set([
+      ...(sessionCompanyId ? [sessionCompanyId] : []),
+      ...opAccessAllowed,
+      ...topLevelAllowed,
+    ])
+  );
 
   if (!canCrossCompany) {
-    if (sessionCompanyId) {
-      companyId = sessionCompanyId;
-    } else if (allowedCompanyIds.length > 0) {
-      if (companyId && !allowedCompanyIds.includes(companyId)) {
+    if (authorizedCompanyIds.length === 0) {
+      return NextResponse.json(
+        { error: "Forbidden: Company identity is required to access commercial opportunity cases." },
+        { status: 403 }
+      );
+    }
+    if (companyId) {
+      if (!authorizedCompanyIds.includes(companyId)) {
         return NextResponse.json(
           { error: "Forbidden: Company boundary violation." },
           { status: 403 }
         );
       }
-    } else {
-      return NextResponse.json(
-        { error: "Forbidden: Company identity is required to access commercial opportunity cases." },
-        { status: 403 }
-      );
+    } else if (authorizedCompanyIds.length === 1) {
+      companyId = authorizedCompanyIds[0];
     }
   }
 
@@ -122,8 +131,8 @@ export async function GET(request: Request) {
   try {
     const where: any = {};
 
-    if (!canCrossCompany && !sessionCompanyId && allowedCompanyIds.length > 0 && !companyId) {
-      where.companyId = { in: allowedCompanyIds };
+    if (!canCrossCompany && !companyId && authorizedCompanyIds.length > 1) {
+      where.companyId = { in: authorizedCompanyIds };
     } else if (companyId) {
       where.companyId = companyId;
     }

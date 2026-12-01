@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { checkApiAuth } from "@/lib/api-guards";
+import { getAuthorizedCompanyIds, isAdminUser } from "@/lib/permissions";
 import { prisma } from "@ahh-wfm/database";
 import { z } from "zod";
 
@@ -276,8 +277,42 @@ function safeError(err: unknown): Response {
   return NextResponse.json({ success: false, error: "Internal Server Error" }, { status: 500 }) as unknown as Response;
 }
 
+function getPc2aAuthorizedCompanyIds(user: any): string[] {
+  const sessionCompanyId =
+    typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
+  const topLevelAllowed = Array.isArray(user?.allowedCompanyIds)
+    ? user.allowedCompanyIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+    : [];
+  const opAccessAllowed = getAuthorizedCompanyIds(user);
+  return Array.from(
+    new Set([
+      ...(sessionCompanyId ? [sessionCompanyId] : []),
+      ...opAccessAllowed,
+      ...topLevelAllowed,
+    ])
+  );
+}
+
+function assertPc2aMasterCompanyAccess(
+  user: any,
+  master: { companyId?: string | null } | null | undefined
+): Response | null {
+  if (!master?.companyId) return null;
+  if (isAdminUser(user)) return null;
+  const authorized = getPc2aAuthorizedCompanyIds(user);
+  if (authorized.length === 0 || !authorized.includes(master.companyId)) {
+    return NextResponse.json(
+      { success: false, error: "Forbidden: Cross-company access denied" },
+      { status: 403 }
+    ) as unknown as Response;
+  }
+  return null;
+}
+
 export {
   checkApiAuth,
+  getPc2aAuthorizedCompanyIds,
+  assertPc2aMasterCompanyAccess,
   parseBody,
   getTable,
   TABLE_MAP,

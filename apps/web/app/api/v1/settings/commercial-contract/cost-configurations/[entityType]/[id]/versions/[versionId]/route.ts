@@ -3,7 +3,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import {
-  checkApiAuth, getTable, parseBody, writeAudit, safeError,
+  checkApiAuth, assertPc2aMasterCompanyAccess, getTable, parseBody, writeAudit, safeError,
   CategoryVersionSchema, ElementVersionSchema, DriverVersionSchema,
   RateCardVersionSchema, FormulaVersionSchema, PackageVersionSchema,
 } from "@/lib/server/pc2a-shared";
@@ -24,16 +24,20 @@ export async function GET(
   try {
     const auth = await checkApiAuth(undefined, { requiredPermission: "precontract.costConfig.view" });
     if (auth.error) return auth.error;
+    const user = auth.session!.user as any;
 
     let tbl: ReturnType<typeof getTable>;
     try { tbl = getTable(params.entityType); } catch (e) { return safeError(e) as any; }
 
     const version = await (prisma as any)[tbl.version].findUnique({
       where: { id: params.versionId },
+      include: { master: { select: { companyId: true } } },
     });
     if (!version || version.masterId !== params.id) {
       return NextResponse.json({ success: false, error: "Not found" }, { status: 404 });
     }
+    const compErr = assertPc2aMasterCompanyAccess(user, version.master);
+    if (compErr) return compErr as any;
 
     // Include package items if relevant
     let data: any = version;
@@ -62,10 +66,15 @@ export async function PATCH(
     let tbl: ReturnType<typeof getTable>;
     try { tbl = getTable(params.entityType); } catch (e) { return safeError(e) as any; }
 
-    const version = await (prisma as any)[tbl.version].findUnique({ where: { id: params.versionId } });
+    const version = await (prisma as any)[tbl.version].findUnique({
+      where: { id: params.versionId },
+      include: { master: { select: { companyId: true } } },
+    });
     if (!version || version.masterId !== params.id) {
       return NextResponse.json({ success: false, error: "Not found" }, { status: 404 });
     }
+    const compErr = assertPc2aMasterCompanyAccess(user, version.master);
+    if (compErr) return compErr as any;
     if (version.status !== "DRAFT") {
       return NextResponse.json({ success: false, error: "Only DRAFT versions can be updated" }, { status: 409 });
     }

@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { hasPermission, isAdminUser } from "@/lib/permissions";
 import {
-  checkApiAuth, getTable, parseBody, writeAudit, safeError,
+  checkApiAuth, assertPc2aMasterCompanyAccess, getTable, parseBody, writeAudit, safeError,
   assertValidTransition, actionToState, LifecycleActionSchema,
   ENTITY_TYPE_MAP,
 } from "@/lib/server/pc2a-shared";
@@ -51,9 +51,8 @@ export async function POST(
     if (!version || version.masterId !== params.id) {
       return NextResponse.json({ success: false, error: "Not found" }, { status: 404 });
     }
-    if (version.master?.companyId && user.companyId && version.master.companyId !== user.companyId && !isAdminUser(user)) {
-      return NextResponse.json({ success: false, error: "Forbidden: Cross-company access denied" }, { status: 403 });
-    }
+    const compErr = assertPc2aMasterCompanyAccess(user, version.master);
+    if (compErr) return compErr as any;
 
     // ── RESUBMIT: Creates a new Draft cloned from the rejected version ───────
     if (action === "RESUBMIT") {

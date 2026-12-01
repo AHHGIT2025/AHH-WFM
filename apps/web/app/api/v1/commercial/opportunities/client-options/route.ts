@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { checkApiAuth } from "@/lib/api-guards";
-import { hasPermission, isAdminUser } from "@/lib/permissions";
+import { getAuthorizedCompanyIds, hasPermission, isAdminUser } from "@/lib/permissions";
 import {
   canAccessExistingClientMaster,
   EXISTING_CLIENT_OWNERSHIP_RESTRICTED_REASON,
@@ -84,36 +84,38 @@ export async function GET(request: Request) {
 
   const sessionCompanyId =
     typeof user?.companyId === "string" && user.companyId.trim().length > 0 ? user.companyId.trim() : null;
-  const allowedCompanyIds = Array.isArray(user?.allowedCompanyIds)
+  const topLevelAllowed = Array.isArray(user?.allowedCompanyIds)
     ? user.allowedCompanyIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
     : [];
+  const opAccessAllowed = getAuthorizedCompanyIds(user);
+  const authorizedCompanyIds = Array.from(
+    new Set([
+      ...(sessionCompanyId ? [sessionCompanyId] : []),
+      ...opAccessAllowed,
+      ...topLevelAllowed,
+    ])
+  );
 
-  let authorizedCompanyIds: string[] | null = null;
   let prospectCompanyFilter: any = undefined;
   if (!canCrossCompany) {
-    if (sessionCompanyId) {
-      if (requestedCompanyId && requestedCompanyId !== sessionCompanyId) {
-        return NextResponse.json(
-          { error: "Forbidden: Company boundary violation." },
-          { status: 403 }
-        );
-      }
-      authorizedCompanyIds = [sessionCompanyId];
-      prospectCompanyFilter = sessionCompanyId;
-    } else if (allowedCompanyIds.length > 0) {
-      if (requestedCompanyId && !allowedCompanyIds.includes(requestedCompanyId)) {
-        return NextResponse.json(
-          { error: "Forbidden: Company boundary violation." },
-          { status: 403 }
-        );
-      }
-      authorizedCompanyIds = requestedCompanyId ? [requestedCompanyId] : allowedCompanyIds;
-      prospectCompanyFilter = requestedCompanyId || { in: allowedCompanyIds };
-    } else {
+    if (authorizedCompanyIds.length === 0) {
       return NextResponse.json(
         { error: "Forbidden: Company identity is required to load commercial client options." },
         { status: 403 }
       );
+    }
+    if (requestedCompanyId) {
+      if (!authorizedCompanyIds.includes(requestedCompanyId)) {
+        return NextResponse.json(
+          { error: "Forbidden: Company boundary violation." },
+          { status: 403 }
+        );
+      }
+      prospectCompanyFilter = requestedCompanyId;
+    } else if (authorizedCompanyIds.length === 1) {
+      prospectCompanyFilter = authorizedCompanyIds[0];
+    } else {
+      prospectCompanyFilter = { in: authorizedCompanyIds };
     }
   } else if (requestedCompanyId) {
     prospectCompanyFilter = requestedCompanyId;

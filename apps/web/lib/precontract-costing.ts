@@ -470,8 +470,17 @@ export async function calculateCostingEstimate(
         ]
       }
     });
+    const byCode = new Map<string, any[]>();
     for (const em of elemMasters || []) {
-      if (em.operationType && em.operationType !== targetOperationType) {
+      const list = byCode.get(em.code) || [];
+      list.push(em);
+      byCode.set(em.code, list);
+    }
+    for (const [, list] of byCode.entries()) {
+      const hasCompatible = list.some(
+        (em) => !em.operationType || em.operationType === targetOperationType
+      );
+      if (!hasCompatible) {
         pc2aRateCardVersion = null;
         break;
       }

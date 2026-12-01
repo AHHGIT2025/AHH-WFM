@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import { isAdminUser } from "@/lib/permissions";
 import {
-  checkApiAuth, getTable, parseBody, writeAudit, safeError, PaginationSchema,
+  checkApiAuth, getPc2aAuthorizedCompanyIds, getTable, parseBody, writeAudit, safeError, PaginationSchema,
   CategoryMasterSchema, ElementMasterSchema, DriverMasterSchema,
   RateCardMasterSchema, FormulaMasterSchema, PackageMasterSchema,
 } from "@/lib/server/pc2a-shared";
@@ -36,15 +36,20 @@ export async function GET(
     const limit = q?.limit ?? 20;
 
     const where: any = {};
-    if (user.companyId && !isAdminUser(user)) {
-      where.OR = [{ companyId: user.companyId }, { companyId: null }];
+    if (!isAdminUser(user)) {
+      const authorizedCompanyIds = getPc2aAuthorizedCompanyIds(user);
+      if (authorizedCompanyIds.length > 0) {
+        where.OR = [{ companyId: { in: authorizedCompanyIds } }, { companyId: null }];
+      } else {
+        where.companyId = null;
+      }
     }
 
     const [total, records] = await Promise.all([
       (prisma as any)[tbl.master].count({ where }),
       (prisma as any)[tbl.master].findMany({
         where,
-        include: { versions: { orderBy: { versionNumber: "desc" }, take: 1 } },
+        include: { versions: { orderBy: { versionNumber: "desc" }, take: 10 } },
         skip: (page - 1) * limit,
         take: limit,
         orderBy: { createdAt: "desc" },

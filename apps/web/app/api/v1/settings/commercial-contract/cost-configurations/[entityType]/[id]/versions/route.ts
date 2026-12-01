@@ -3,7 +3,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@ahh-wfm/database";
 import {
-  checkApiAuth, getTable, parseBody, writeAudit, safeError,
+  checkApiAuth, assertPc2aMasterCompanyAccess, getTable, parseBody, writeAudit, safeError,
   CategoryVersionSchema, ElementVersionSchema, DriverVersionSchema,
   RateCardVersionSchema, FormulaVersionSchema, PackageVersionSchema,
 } from "@/lib/server/pc2a-shared";
@@ -24,9 +24,18 @@ export async function GET(
   try {
     const auth = await checkApiAuth(undefined, { requiredPermission: "precontract.costConfig.view" });
     if (auth.error) return auth.error;
+    const user = auth.session!.user as any;
 
     let tbl: ReturnType<typeof getTable>;
     try { tbl = getTable(params.entityType); } catch (e) { return safeError(e) as any; }
+
+    const master = await (prisma as any)[tbl.master].findUnique({
+      where: { id: params.id },
+      select: { id: true, companyId: true },
+    });
+    if (!master) return NextResponse.json({ success: false, error: "Master record not found" }, { status: 404 });
+    const compErr = assertPc2aMasterCompanyAccess(user, master);
+    if (compErr) return compErr as any;
 
     const versions = await (prisma as any)[tbl.version].findMany({
       where: { masterId: params.id },
@@ -55,10 +64,9 @@ export async function POST(
     const master = await (prisma as any)[tbl.master].findUnique({ where: { id: params.id } });
     if (!master) return NextResponse.json({ success: false, error: "Master record not found" }, { status: 404 });
 
-    // Enforce company isolation
-    if (master.companyId && user.companyId && master.companyId !== user.companyId) {
-      return NextResponse.json({ success: false, error: "Forbidden: wrong company" }, { status: 403 });
-    }
+    // Enforce fail-closed company isolation
+    const compErr = assertPc2aMasterCompanyAccess(user, master);
+    if (compErr) return compErr as any;
 
     // Enforce SG/FM scope isolation
     if (master.operationType) {
