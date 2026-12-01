@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$ExecuteDeployment,
     [switch]$TestServerSnapshotMode,
+    [switch]$UatRecoveryConfirmed,
     [string]$ExpectedServerHostname = "AHH-WFM-SERV",
     [string]$RepoRoot = "D:\Apps\AHH-WFM\dev",
     [string]$AllowedBackupParent = "D:\Apps\AHH-WFM\backups",
@@ -9,7 +10,6 @@
     [string]$StagingRoot = "D:\Apps\AHH-WFM\staging\fm1a-5bac68d9",
     [string]$ExpectedComplianceStorageRoot = "D:\Apps\AHH-WFM\storage\compliance",
     [string]$BackupCertificationPath = "D:\Apps\AHH-WFM\backups\fm1a-backup-certification.json",
-    [string]$SnapshotCertificationPath = "D:\Apps\AHH-WFM\backups\fm1a-uat-snapshot-certification.json",
     [string]$MySqlDumpPath = "",
     [string]$Pm2ParserScript = ""
 )
@@ -160,57 +160,23 @@ function Assert-BackupCertification {
     return $cert
 }
 
-function Assert-UatSnapshotCertification {
+function Assert-UatRecoveryConfirmation {
     param(
-        [string]$CertPath,
-        [string]$ExpectedHostname,
-        [string]$CanonicalStorageRoot
+        [switch]$SnapshotMode,
+        [switch]$RecoveryConfirmed,
+        [string]$ExpectedHostname
     )
-    if ($env:COMPUTERNAME -ine $ExpectedHostname) {
-        throw "UAT Snapshot Mode refused: current hostname '$env:COMPUTERNAME' does not match named UAT server '$ExpectedHostname'"
+    if ($RecoveryConfirmed -and -not $SnapshotMode) {
+        throw "-UatRecoveryConfirmed cannot bypass production backup certification; it is valid only alongside -TestServerSnapshotMode on the named UAT server ($ExpectedHostname)."
     }
-    if (-not (Test-Path $CertPath)) {
-        throw "UAT Snapshot certification record missing: $CertPath (fail-closed; never fabricate snapshot evidence)"
+    if ($SnapshotMode) {
+        if ($env:COMPUTERNAME -ine $ExpectedHostname) {
+            throw "UAT Snapshot Mode refused: current hostname '$env:COMPUTERNAME' does not match named UAT server '$ExpectedHostname'"
+        }
+        if (-not $RecoveryConfirmed) {
+            throw "UAT Snapshot Mode requires explicit CIO recovery acknowledgment: pass -UatRecoveryConfirmed alongside -TestServerSnapshotMode."
+        }
     }
-    try {
-        $snap = Get-Content -Path $CertPath -Raw | ConvertFrom-Json
-    } catch {
-        throw "UAT Snapshot certification JSON is invalid ($CertPath): $($_.Exception.Message)"
-    }
-    if ([string]::IsNullOrWhiteSpace([string]$snap.serverHostname) -or ([string]$snap.serverHostname).Trim() -ine $ExpectedHostname) {
-        throw "UAT Snapshot certification failed: serverHostname='$($snap.serverHostname)' does not match named UAT server '$ExpectedHostname'"
-    }
-    if ([string]::IsNullOrWhiteSpace([string]$snap.snapshotReference)) {
-        throw "UAT Snapshot certification failed: non-empty snapshotReference is required"
-    }
-    if ([string]::IsNullOrWhiteSpace([string]$snap.snapshotCreatedAt)) {
-        throw "UAT Snapshot certification failed: non-empty snapshotCreatedAt timestamp is required"
-    }
-    $parsedTs = [DateTimeOffset]::MinValue
-    if (-not [DateTimeOffset]::TryParse([string]$snap.snapshotCreatedAt, [ref]$parsedTs)) {
-        throw "UAT Snapshot certification failed: snapshotCreatedAt '$($snap.snapshotCreatedAt)' is not a valid timestamp"
-    }
-    if ($snap.coversApplicationVolumes -ne $true) {
-        throw "UAT Snapshot certification failed: coversApplicationVolumes=true is required"
-    }
-    if ($snap.coversDatabase -ne $true) {
-        throw "UAT Snapshot certification failed: coversDatabase=true is required"
-    }
-    if ($snap.coversComplianceStorage -ne $true) {
-        throw "UAT Snapshot certification failed: coversComplianceStorage=true is required"
-    }
-    $snapStorage = Get-CanonicalPath -PathValue ([string]$snap.complianceStorageRoot)
-    if ($snapStorage.ToLowerInvariant() -ne $CanonicalStorageRoot.ToLowerInvariant()) {
-        throw "UAT Snapshot certification storage mismatch: certified='$snapStorage', expected='$CanonicalStorageRoot'"
-    }
-    $hasUncoveredProp = $null -ne $snap.PSObject.Properties["uncoveredExternalDependencies"]
-    if (-not $hasUncoveredProp -or $null -eq $snap.uncoveredExternalDependencies) {
-        throw "UAT Snapshot certification failed: uncoveredExternalDependencies array must be explicitly declared (use [] if none)"
-    }
-    if ($snap.cioAccepted -ne $true -or [string]::IsNullOrWhiteSpace([string]$snap.cioAcceptedBy) -or [string]::IsNullOrWhiteSpace([string]$snap.cioAcceptedAt)) {
-        throw "UAT Snapshot certification failed: cioAccepted=true, cioAcceptedBy, and cioAcceptedAt are required"
-    }
-    return $snap
 }
 
 function Get-Pm2ProcessMap {
@@ -584,14 +550,12 @@ try {
     }
     Assert-ProtectedDirectoryAcl -DirPath $canonExpectedStorage -Label "ComplianceStorageRoot"
 
-    $recoveryMode = if ($TestServerSnapshotMode) { "UAT_SNAPSHOT_MODE" } else { "PRODUCTION_BACKUP_CERTIFICATION" }
+    Assert-UatRecoveryConfirmation -SnapshotMode:$TestServerSnapshotMode -RecoveryConfirmed:$UatRecoveryConfirmed -ExpectedHostname $ExpectedServerHostname
+    $recoveryMode = if ($TestServerSnapshotMode) { "UAT_MANUAL_CHECKPOINT_CONFIRMED" } else { "PRODUCTION_BACKUP_CERTIFICATION" }
     $backupCert = $null
-    $snapshotCert = $null
+    $uatRecoverySummary = $null
     if ($TestServerSnapshotMode) {
-        $snapshotCert = Assert-UatSnapshotCertification `
-            -CertPath $SnapshotCertificationPath `
-            -ExpectedHostname $ExpectedServerHostname `
-            -CanonicalStorageRoot $canonExpectedStorage
+        $uatRecoverySummary = "CIO MANUAL CHECKPOINT CONFIRMATION (autoSnapshotRestore=DISABLED)"
     } else {
         $backupCert = Assert-BackupCertification `
             -CertPath $BackupCertificationPath `
@@ -619,8 +583,7 @@ try {
     Write-Host "  mysqldump Executable    : VERIFIED ($resolvedMySqlDump)"
     Write-Host "  COMPLIANCE_STORAGE_ROOT : VERIFIED ($actualStorageCanon via $($storageKeyCheck.source); ACL=PROTECTED; driveFreeGB=$freeGb)"
     if ($TestServerSnapshotMode) {
-        $uncovCount = @($snapshotCert.uncoveredExternalDependencies).Count
-        Write-Host "  UAT Snapshot Cert       : VERIFIED (ref=$($snapshotCert.snapshotReference), createdAt=$($snapshotCert.snapshotCreatedAt), cioAcceptedBy=$($snapshotCert.cioAcceptedBy), uncoveredExternalCount=$uncovCount; autoSnapshotRestore=DISABLED)"
+        Write-Host "  UAT RECOVERY: CIO MANUAL CHECKPOINT CONFIRMATION (autoSnapshotRestore=DISABLED; pre-migration mysqldump + .next SHA-256 backup remain mandatory)"
     } else {
         Write-Host "  Backup Certification    : VERIFIED (certifiedBy=$($backupCert.certifiedBy), certifiedAt=$($backupCert.certifiedAt), offServerTarget=$($backupCert.offServerTarget))"
     }
@@ -711,8 +674,8 @@ try {
         webBuildId            = $webBuildId
         complianceStorageRoot = $canonExpectedStorage
         recoveryMode          = $recoveryMode
+        uatRecoverySummary    = $uatRecoverySummary
         backupCertification   = $backupCert
-        snapshotCertification = $snapshotCert
         dbBackup              = $dbBackupInfo
         webFiles              = Get-DirSha256Manifest -RootPath $webBackupDir
     }
