@@ -118,10 +118,48 @@ function Get-Pm2ProcessList {
     return @((($sanitized -join "`n") | ConvertFrom-Json))
 }
 
+function Get-DirectoryHashManifest {
+    param([string]$RootDir)
+    $resolvedRoot = (Resolve-Path $RootDir).Path.TrimEnd('\')
+    $manifestMap = [ordered]@{}
+    $files = @(Get-ChildItem -Path $resolvedRoot -Recurse -File | Sort-Object FullName)
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($resolvedRoot.Length + 1)
+        $manifestMap[$rel] = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+    }
+    return $manifestMap
+}
+
+function Assert-DirectoryMatchesManifest {
+    param(
+        [string]$RootDir,
+        [System.Collections.IDictionary]$ExpectedManifest,
+        [string]$Label
+    )
+    if (-not (Test-Path $RootDir)) {
+        throw "Verification failed ($Label): directory missing: $RootDir"
+    }
+    $actual = Get-DirectoryHashManifest -RootDir $RootDir
+    if ($actual.Count -ne $ExpectedManifest.Count) {
+        throw "Verification failed ($Label): file count mismatch (expected $($ExpectedManifest.Count), got $($actual.Count))."
+    }
+    foreach ($rel in $ExpectedManifest.Keys) {
+        if (-not $actual.Contains($rel)) {
+            throw "Verification failed ($Label): missing file '$rel'."
+        }
+        if ($actual[$rel] -ne $ExpectedManifest[$rel]) {
+            throw "Verification failed ($Label): SHA-256 mismatch for '$rel' (expected $($ExpectedManifest[$rel]), got $($actual[$rel]))."
+        }
+    }
+}
+
 function Get-DescendantPids {
     param([int]$RootPid)
-    $result = New-Object System.Collections.Generic.HashSet[int]
-    [void]$result.Add($RootPid)
+    $pidList = New-Object System.Collections.Generic.List[int]
+    $seen = New-Object System.Collections.Generic.HashSet[int]
+    if ($seen.Add($RootPid)) {
+        $pidList.Add($RootPid)
+    }
     $queue = New-Object System.Collections.Generic.Queue[int]
     $queue.Enqueue($RootPid)
     while ($queue.Count -gt 0) {
@@ -129,13 +167,14 @@ function Get-DescendantPids {
         $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $parentId" -ErrorAction SilentlyContinue
         if ($children) {
             foreach ($child in @($children)) {
-                if ($child -and $child.ProcessId -and $result.Add([int]$child.ProcessId)) {
+                if ($child -and $child.ProcessId -and $seen.Add([int]$child.ProcessId)) {
+                    $pidList.Add([int]$child.ProcessId)
                     $queue.Enqueue([int]$child.ProcessId)
                 }
             }
         }
     }
-    return $result
+    return , $pidList.ToArray()
 }
 
 function Assert-WebHealthAndOwnership {
@@ -162,13 +201,13 @@ function Assert-WebHealthAndOwnership {
         }
     }
 
-    # Verify listening port OwningProcess belongs to ahh-wfm-web-dev or its child process
-    $allowedPids = Get-DescendantPids -RootPid ([int]$webProc.pid)
-    $listeners = Get-NetTCPConnection -LocalPort $HealthPort -State Listen -ErrorAction Stop
-    $matchedListener = $listeners | Where-Object { $allowedPids.Contains([int]$_.OwningProcess) } | Select-Object -First 1
+    # Verify listening port OwningProcess belongs to ahh-wfm-web-dev or its descendant child process (safe for single-PID and parent-child trees)
+    $allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))
+    $listeners = @(Get-NetTCPConnection -LocalPort $HealthPort -State Listen -ErrorAction Stop)
+    $matchedListener = $listeners | Where-Object { $allowedPids -contains ([int]$_.OwningProcess) } | Select-Object -First 1
     if (-not $matchedListener) {
         $actualPids = ($listeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ", "
-        throw "Port $HealthPort is NOT owned by '$Pm2ProcessName' (PM2 PID=$($webProc.pid)); listening PID(s): $actualPids"
+        throw "Port $HealthPort is NOT owned by '$Pm2ProcessName' (PM2 PID=$($webProc.pid), allowed=[$($allowedPids -join ',')]); listening PID(s): $actualPids"
     }
 
     # HTTP 200 localhost + LAN checks
@@ -224,11 +263,27 @@ function Invoke-ZeroRebuildRollback {
             throw "No verified .next snapshot found for rollback."
         }
 
+        # Verify COMPLETE restored artifact inventory and SHA-256 hashes BEFORE starting or marking ROLLBACK_COMPLETE
+        if ($null -eq $liveNextManifest -or $liveNextManifest.Count -eq 0) {
+            throw "Pre-cutover .next hash manifest unavailable for rollback verification."
+        }
+        Assert-DirectoryMatchesManifest -RootDir $liveNextDir -ExpectedManifest $liveNextManifest -Label "post-rollback .next"
+        if ($liveDbDistIndexSha256) {
+            if (-not (Test-Path $liveDbDistIndex) -or ((Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistIndexSha256)) {
+                throw "Post-rollback verification failed: dist/index.js SHA-256 mismatch."
+            }
+        }
+        if ($liveDbDistDtsSha256) {
+            if (-not (Test-Path $liveDbDistDts) -or ((Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistDtsSha256)) {
+                throw "Post-rollback verification failed: dist/index.d.ts SHA-256 mismatch."
+            }
+        }
+
         Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("start", $Pm2ProcessName) -Label "pm2 start (rollback)"
         Start-Sleep -Seconds 5
         Assert-WebHealthAndOwnership -BaselineOtherProcesses $BaselineOtherProcesses
         Save-Manifest -Status "ROLLBACK_COMPLETE" -ErrorMessage $OriginalError -OriginalError $OriginalError
-        Write-Host "=== ROLLBACK_COMPLETE - Baseline $ExpectedBaselineSha restored without rebuild ==="
+        Write-Host "=== ROLLBACK_COMPLETE - Baseline $ExpectedBaselineSha restored and SHA-256 verified without rebuild ==="
     } catch {
         $rollbackErr = $_.Exception.Message
         $combinedErr = if ($OriginalError) { "Original error: $OriginalError | Rollback error: $rollbackErr" } else { "Rollback error: $rollbackErr" }
@@ -238,6 +293,10 @@ function Invoke-ZeroRebuildRollback {
 }
 
 $baselineOtherProcesses = @{}
+$liveNextManifest = $null
+$liveDbDistIndexSha256 = $null
+$liveDbDistDtsSha256 = $null
+$snapshotManifestPath = Join-Path $BackupRoot "pre-cutover-hashes-$shortBaseline-$timestamp.json"
 
 try {
     # =========================================================================
@@ -288,12 +347,23 @@ try {
     if (-not (Test-Path $liveEngineDll)) {
         throw "BLOCKED: Live Prisma query engine DLL missing: $liveEngineDll"
     }
-    $liveEngineSha256 = (Get-FileHash -Path $liveEngineDll -Algorithm SHA256).Hash
+    $liveEngineSha256 = (Get-FileHash -Path $liveEngineDll -Algorithm SHA256).Hash.ToUpperInvariant()
 
-    # Capture immutable pre-cutover snapshot of all release-dependent artifacts BEFORE any build or stop
+    # Capture immutable pre-cutover snapshot of ALL release-dependent artifacts BEFORE any build or stop
     if (-not (Test-Path (Join-Path $liveNextDir "BUILD_ID"))) {
         throw "BLOCKED: Live .next/BUILD_ID missing in $liveNextDir; cannot capture verified rollback snapshot."
     }
+    $liveNextManifest = Get-DirectoryHashManifest -RootDir $liveNextDir
+    if ($liveNextManifest.Count -eq 0) {
+        throw "BLOCKED: Live .next directory contains zero files."
+    }
+    if (Test-Path $liveDbDistIndex) {
+        $liveDbDistIndexSha256 = (Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant()
+    }
+    if (Test-Path $liveDbDistDts) {
+        $liveDbDistDtsSha256 = (Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant()
+    }
+
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
     Copy-Item -Recurse -Force -Path $liveNextDir -Destination $snapshotDir
     if (Test-Path $liveDbDistIndex) {
@@ -303,29 +373,27 @@ try {
         Copy-Item -Force -Path $liveDbDistDts -Destination $snapshotDbDistDts
     }
 
-    # Verify pre-cutover snapshot completeness via SHA-256 BEFORE any staging build or PM2 stop
-    $liveBuildIdPath = Join-Path $liveNextDir "BUILD_ID"
-    $snapBuildIdPath = Join-Path $snapshotDir "BUILD_ID"
-    if (-not (Test-Path $snapBuildIdPath)) {
-        throw "BLOCKED: Incomplete pre-cutover snapshot - missing $snapBuildIdPath"
-    }
-    if ((Get-FileHash -Path $liveBuildIdPath -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapBuildIdPath -Algorithm SHA256).Hash) {
-        throw "BLOCKED: Incomplete pre-cutover snapshot - BUILD_ID SHA-256 mismatch."
-    }
-    $snapServerDir = Join-Path $snapshotDir "server"
-    if (-not (Test-Path $snapServerDir) -or (@(Get-ChildItem -Path $snapServerDir -Recurse -File -ErrorAction SilentlyContinue)).Count -eq 0) {
-        throw "BLOCKED: Incomplete pre-cutover snapshot - missing server artifacts in $snapServerDir"
-    }
-    if (Test-Path $liveDbDistIndex) {
-        if (-not (Test-Path $snapshotDbDistIndex) -or ((Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapshotDbDistIndex -Algorithm SHA256).Hash)) {
+    # Verify COMPLETE pre-cutover snapshot file inventory and SHA-256 hashes BEFORE any staging build or PM2 stop
+    Assert-DirectoryMatchesManifest -RootDir $snapshotDir -ExpectedManifest $liveNextManifest -Label "pre-cutover .next snapshot"
+    if ($liveDbDistIndexSha256) {
+        if (-not (Test-Path $snapshotDbDistIndex) -or ((Get-FileHash -Path $snapshotDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistIndexSha256)) {
             throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.js SHA-256 mismatch."
         }
     }
-    if (Test-Path $liveDbDistDts) {
-        if (-not (Test-Path $snapshotDbDistDts) -or ((Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapshotDbDistDts -Algorithm SHA256).Hash)) {
+    if ($liveDbDistDtsSha256) {
+        if (-not (Test-Path $snapshotDbDistDts) -or ((Get-FileHash -Path $snapshotDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistDtsSha256)) {
             throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.d.ts SHA-256 mismatch."
         }
     }
+    [ordered]@{
+        baselineSha        = $ExpectedBaselineSha
+        nextFileCount      = $liveNextManifest.Count
+        nextFiles          = $liveNextManifest
+        dbDistIndexSha256  = $liveDbDistIndexSha256
+        dbDistDtsSha256    = $liveDbDistDtsSha256
+        sharedEngineSha256 = $liveEngineSha256
+    } | ConvertTo-Json -Depth 6 | Set-Content -Path $snapshotManifestPath -Encoding UTF8
+
     $manifest.snapshotVerified = $true
     Save-Manifest -Status "PREFLIGHT_AND_SNAPSHOT_COMPLETE"
 

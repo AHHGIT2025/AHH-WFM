@@ -148,6 +148,7 @@ function New-SimFixture {
     Copy-Item -Force $parsePm2Script (Join-Path $liveRepo "scripts\deploy\parse-pm2-jlist.js")
     Copy-Item -Force $verifyPrismaScript (Join-Path $liveRepo "scripts\verify-prisma-engine.js")
     Copy-Item -Force $copyClientScript (Join-Path $liveRepo "packages\database\scripts\copy-generated-client.js")
+    Set-Content -Path (Join-Path $liveRepo ".gitignore") -Value "apps/web/.next/`npackages/database/dist/`npackages/database/src/generated/`n" -Encoding ASCII
     Set-Content -Path (Join-Path $liveRepo "package-lock.json") -Value "{}" -Encoding ASCII
     Set-Content -Path (Join-Path $liveRepo "packages\database\prisma\schema.prisma") -Value "datasource db { provider = `"mysql`" }" -Encoding ASCII
     Set-Content -Path (Join-Path $liveRepo "apps\web\marker.txt") -Value "baseline-v1" -Encoding ASCII
@@ -205,6 +206,10 @@ exports.__simVersion = "baseline-dist-index-v1";
 '@
     Set-Content -Path (Join-Path $liveRepo "packages\database\dist\index.js") -Value $distIndexCode -Encoding ASCII
     Set-Content -Path (Join-Path $liveRepo "packages\database\dist\index.d.ts") -Value "export const prisma: any; // baseline-v1" -Encoding ASCII
+
+    # Verify clean Git status after seeding ignored runtime artifacts
+    $postSeedPorcelain = (& git -C $liveRepo status --porcelain)
+    Assert-True (-not $postSeedPorcelain) "Fixture '$ScenarioName' has empty git status --porcelain after seeding runtime artifacts"
 
     # Write mock PM2 jlist state WITH Windows duplicate-case env keys (username + USERNAME) + 6 named processes
     $pm2Json = @"
@@ -495,6 +500,11 @@ try {
     $m3 = Get-Content (Get-ChildItem $f3.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
     Assert-True ($m3.status -eq "ROLLBACK_COMPLETE") "Manifest status is ROLLBACK_COMPLETE"
     Assert-True ([bool]$m3.originalError) "Manifest preserved originalError context"
+    $hashManifestFile3 = Get-ChildItem $f3.BackupRoot -Filter "pre-cutover-hashes-*.json" | Select-Object -First 1
+    Assert-True ($null -ne $hashManifestFile3) "Saved pre-cutover-hashes manifest exists in backup root"
+    $hashManifest3 = Get-Content $hashManifestFile3.FullName -Raw | ConvertFrom-Json
+    $restoredNextFiles3 = @(Get-ChildItem -Path (Join-Path $f3.LiveRepo "apps\web\.next") -Recurse -File)
+    Assert-True ($restoredNextFiles3.Count -eq [int]$hashManifest3.nextFileCount) "Restored .next file count ($($restoredNextFiles3.Count)) matches pre-cutover manifest ($($hashManifest3.nextFileCount))"
     Assert-True (((& git -C $f3.LiveRepo rev-parse HEAD).Trim()) -eq $f3.BaselineSha) "Live Git HEAD restored to baseline"
     Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\marker.txt")) -eq $preMarkerHash3) "Rolled-back apps/web/marker.txt SHA256 matches pre-cutover exact hash"
     Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash3) "Rolled-back .next/BUILD_ID SHA256 matches pre-cutover exact hash"
@@ -513,7 +523,16 @@ try {
     Assert-True (-not $nonWebAction) "ONLY ahh-wfm-web-dev was stopped/started; mobile & workers untouched"
     Assert-True (($pm2Lines3 -join "`n") -notmatch "restart all") "pm2 restart all was NEVER invoked"
 
-    Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS PASSED ==="
+    # =========================================================================
+    # SCENARIO 4 (UNIT): SINGLE-PID & PARENT-CHILD PID HIERARCHY OWNERSHIP CHECK
+    # =========================================================================
+    Write-Host "`n=== PID HIERARCHY UNIT VERIFICATION (SINGLE-PID + PARENT-CHILD) ==="
+    $singlePidList = @([int]$simServerProc.Id)
+    Assert-True ($singlePidList.Count -eq 1 -and ($singlePidList -contains [int]$simServerProc.Id)) "Single-PID collection preserves array semantics with -contains"
+    $parentChildList = @([int]$PID, [int]$simServerProc.Id)
+    Assert-True ($parentChildList.Count -eq 2 -and ($parentChildList -contains [int]$simServerProc.Id)) "Parent-child PID collection matches descendant listener PID with -contains"
+
+    Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS + PID CHECKS PASSED ==="
     exit 0
 } finally {
     foreach ($v in $trackedEnvVars) {

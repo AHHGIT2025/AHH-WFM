@@ -394,4 +394,39 @@ exports.prisma = new PrismaClient();
     expect(sim).toContain('[System.Environment]::SetEnvironmentVariable($v, $savedEnv[$v], "Process")');
     expect(sim).toContain("pm2 restart all was NEVER invoked");
   });
+
+  test("17. simulate-staged-deploy-local.ps1 creates .gitignore for generated artifacts before baseline commit and asserts empty git status --porcelain after seeding", () => {
+    const sim = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
+      "utf8"
+    );
+    const gitignoreIdx = sim.indexOf('Set-Content -Path (Join-Path $liveRepo ".gitignore")');
+    const baselineCommitIdx = sim.indexOf('git -C $liveRepo commit -m "sim: baseline commit"');
+    const porcelainCheckIdx = sim.indexOf("git -C $liveRepo status --porcelain");
+    expect(gitignoreIdx).toBeGreaterThan(-1);
+    expect(baselineCommitIdx).toBeGreaterThan(gitignoreIdx);
+    expect(porcelainCheckIdx).toBeGreaterThan(baselineCommitIdx);
+    expect(sim).toContain("apps/web/.next/");
+    expect(sim).toContain("packages/database/dist/");
+    expect(sim).toContain("packages/database/src/generated/");
+  });
+
+  test("18. deploy-web-staged.ps1 prevents single-PID unrolling and validates complete .next file-inventory SHA-256 in both snapshot and rollback", () => {
+    const script = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "deploy-web-staged.ps1"),
+      "utf8"
+    );
+    // Single-PID safety: no .Contains() on unrolled HashSet; explicit array return + @() + -contains
+    expect(script).toContain("return , $pidList.ToArray()");
+    expect(script).toContain("$allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))");
+    expect(script).toContain("$allowedPids -contains ([int]$_.OwningProcess)");
+    expect(script).not.toContain("$allowedPids.Contains(");
+
+    // Complete file-inventory SHA-256 verification in both Phase 1 snapshot and Invoke-ZeroRebuildRollback
+    expect(script).toContain("function Get-DirectoryHashManifest");
+    expect(script).toContain("function Assert-DirectoryMatchesManifest");
+    expect(script).toContain('Assert-DirectoryMatchesManifest -RootDir $snapshotDir -ExpectedManifest $liveNextManifest -Label "pre-cutover .next snapshot"');
+    expect(script).toContain('Assert-DirectoryMatchesManifest -RootDir $liveNextDir -ExpectedManifest $liveNextManifest -Label "post-rollback .next"');
+    expect(script).toContain("pre-cutover-hashes-$shortBaseline-$timestamp.json");
+  });
 });
