@@ -62,15 +62,24 @@ $manifest = [ordered]@{
     healthPort          = $HealthPort
     stagingDir          = $stagingDir
     snapshotDir         = $snapshotDir
+    snapshotVerified    = $false
     status              = "INITIALIZED"
     liveCutoverStarted  = $false
+    originalError       = $null
     error               = $null
 }
 
 function Save-Manifest {
-    param([string]$Status, [string]$ErrorMessage = $null)
+    param(
+        [string]$Status,
+        [string]$ErrorMessage = $null,
+        [string]$OriginalError = $null
+    )
     $manifest.status = $Status
     $manifest.error = $ErrorMessage
+    if ($null -ne $OriginalError) {
+        $manifest.originalError = $OriginalError
+    }
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
     $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $manifestPath -Encoding UTF8
 }
@@ -188,8 +197,11 @@ function Assert-WebHealthAndOwnership {
 }
 
 function Invoke-ZeroRebuildRollback {
-    param([hashtable]$BaselineOtherProcesses)
-    Write-Warning "=== INITIATING ZERO-REBUILD ATOMIC ROLLBACK TO $ExpectedBaselineSha ==="
+    param(
+        [hashtable]$BaselineOtherProcesses,
+        [string]$OriginalError = $null
+    )
+    [Console]::Error.WriteLine("=== INITIATING ZERO-REBUILD ATOMIC ROLLBACK TO $ExpectedBaselineSha ===")
     try {
         Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("stop", $Pm2ProcessName) -Label "pm2 stop (rollback)"
         Invoke-CheckedCommand -FilePath "git" -ArgumentList @("-C", $LiveRepo, "checkout", "--detach", $ExpectedBaselineSha) -Label "git checkout baseline"
@@ -215,11 +227,13 @@ function Invoke-ZeroRebuildRollback {
         Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("start", $Pm2ProcessName) -Label "pm2 start (rollback)"
         Start-Sleep -Seconds 5
         Assert-WebHealthAndOwnership -BaselineOtherProcesses $BaselineOtherProcesses
-        Save-Manifest -Status "ROLLBACK_COMPLETE"
+        Save-Manifest -Status "ROLLBACK_COMPLETE" -ErrorMessage $OriginalError -OriginalError $OriginalError
         Write-Host "=== ROLLBACK_COMPLETE - Baseline $ExpectedBaselineSha restored without rebuild ==="
     } catch {
-        Save-Manifest -Status "ROLLBACK_FAILED" -ErrorMessage $_.Exception.Message
-        throw "CRITICAL: Rollback failed: $($_.Exception.Message)"
+        $rollbackErr = $_.Exception.Message
+        $combinedErr = if ($OriginalError) { "Original error: $OriginalError | Rollback error: $rollbackErr" } else { "Rollback error: $rollbackErr" }
+        Save-Manifest -Status "ROLLBACK_FAILED" -ErrorMessage $combinedErr -OriginalError $OriginalError
+        [Console]::Error.WriteLine("CRITICAL: Rollback failed: $combinedErr")
     }
 }
 
@@ -288,6 +302,31 @@ try {
     if (Test-Path $liveDbDistDts) {
         Copy-Item -Force -Path $liveDbDistDts -Destination $snapshotDbDistDts
     }
+
+    # Verify pre-cutover snapshot completeness via SHA-256 BEFORE any staging build or PM2 stop
+    $liveBuildIdPath = Join-Path $liveNextDir "BUILD_ID"
+    $snapBuildIdPath = Join-Path $snapshotDir "BUILD_ID"
+    if (-not (Test-Path $snapBuildIdPath)) {
+        throw "BLOCKED: Incomplete pre-cutover snapshot - missing $snapBuildIdPath"
+    }
+    if ((Get-FileHash -Path $liveBuildIdPath -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapBuildIdPath -Algorithm SHA256).Hash) {
+        throw "BLOCKED: Incomplete pre-cutover snapshot - BUILD_ID SHA-256 mismatch."
+    }
+    $snapServerDir = Join-Path $snapshotDir "server"
+    if (-not (Test-Path $snapServerDir) -or (@(Get-ChildItem -Path $snapServerDir -Recurse -File -ErrorAction SilentlyContinue)).Count -eq 0) {
+        throw "BLOCKED: Incomplete pre-cutover snapshot - missing server artifacts in $snapServerDir"
+    }
+    if (Test-Path $liveDbDistIndex) {
+        if (-not (Test-Path $snapshotDbDistIndex) -or ((Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapshotDbDistIndex -Algorithm SHA256).Hash)) {
+            throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.js SHA-256 mismatch."
+        }
+    }
+    if (Test-Path $liveDbDistDts) {
+        if (-not (Test-Path $snapshotDbDistDts) -or ((Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash -ne (Get-FileHash -Path $snapshotDbDistDts -Algorithm SHA256).Hash)) {
+            throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.d.ts SHA-256 mismatch."
+        }
+    }
+    $manifest.snapshotVerified = $true
     Save-Manifest -Status "PREFLIGHT_AND_SNAPSHOT_COMPLETE"
 
     # =========================================================================
@@ -328,6 +367,9 @@ try {
         # =====================================================================
         # PHASE 3: ATOMIC LIVE CUTOVER (ONLY REACHABLE AFTER ALL STAGING GATES PASS)
         # =====================================================================
+        if (-not $manifest.snapshotVerified) {
+            throw "BLOCKED: Refusing live cutover because pre-cutover snapshot was not verified."
+        }
         $manifest.liveCutoverStarted = $true
         Save-Manifest -Status "CUTOVER_IN_PROGRESS"
 
@@ -366,12 +408,12 @@ try {
     }
 } catch {
     $errMsg = $_.Exception.Message
-    Write-Error "Deployment error: $errMsg"
+    [Console]::Error.WriteLine("Deployment error: $errMsg")
     if ($manifest.liveCutoverStarted) {
-        Invoke-ZeroRebuildRollback -BaselineOtherProcesses $baselineOtherProcesses
+        Invoke-ZeroRebuildRollback -BaselineOtherProcesses $baselineOtherProcesses -OriginalError $errMsg
     } else {
-        Save-Manifest -Status "STAGING_FAILED_LIVE_UNTOUCHED" -ErrorMessage $errMsg
-        Write-Host "=== STAGING FAILED - Live service $Pm2ProcessName was NEVER stopped or modified ==="
+        Save-Manifest -Status "STAGING_FAILED_LIVE_UNTOUCHED" -ErrorMessage $errMsg -OriginalError $errMsg
+        [Console]::Error.WriteLine("=== STAGING FAILED - Live service $Pm2ProcessName was NEVER stopped or modified ===")
     }
     exit 1
 } finally {

@@ -21,9 +21,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Hard safety guard: never run simulation on SERVER host
+# Hard safety guard: never run simulation on SERVER host or against production/SERVER paths
 if ($env:COMPUTERNAME -ieq "AHH-WFM-SERV") {
     throw "BLOCKED: simulate-staged-deploy-local.ps1 must NEVER be executed on SERVER (AHH-WFM-SERV)."
+}
+if ($RepoRoot -match '\\\\' -or $RepoRoot -imatch 'Apps\\AHH-WFM') {
+    throw "BLOCKED: Refusing SERVER/UNC/production RepoRoot path: $RepoRoot"
 }
 
 $deployScript = Join-Path $RepoRoot "scripts\deploy\deploy-web-staged.ps1"
@@ -37,10 +40,20 @@ foreach ($req in @($deployScript, $parsePm2Script, $verifyPrismaScript, $copyCli
     }
 }
 
+$tempBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
 $ts = Get-Date -Format "yyyyMMdd-HHmmss"
-$sandbox = Join-Path $env:TEMP "ahh-wfm-gate2cc-sim-$ts"
+$sandbox = [System.IO.Path]::GetFullPath((Join-Path $tempBase "ahh-wfm-gate2cc-sim-$ts"))
+if (-not $sandbox.StartsWith($tempBase, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "BLOCKED: Sandbox path '$sandbox' escaped disposable temp root '$tempBase'."
+}
 $shimDir = Join-Path $sandbox "shims"
 $simServerProc = $null
+
+$trackedEnvVars = @("PATH", "SIM_PM2_LOG", "SIM_PM2_STATE", "SIM_NPM_LOG", "SIM_MODE_FILE", "SIM_FAIL_STAGING")
+$savedEnv = @{}
+foreach ($v in $trackedEnvVars) {
+    $savedEnv[$v] = [System.Environment]::GetEnvironmentVariable($v, "Process")
+}
 
 function Get-Sha256 {
     param([string]$Path)
@@ -333,20 +346,30 @@ process.exit(0);
     Set-Content -Path (Join-Path $shimDir "npx.cmd") -Value "@echo off`r`nnode `"$npmJs`" %*`r`n" -Encoding ASCII
 }
 
-$origPath = $env:PATH
-
 try {
     New-Item -ItemType Directory -Force -Path $sandbox, $shimDir | Out-Null
     $modeFile = Join-Path $sandbox "http-mode.txt"
     Set-Content -Path $modeFile -Value "HEALTHY" -Encoding ASCII
 
-    # Start isolated local HTTP server for port-PID ownership & rollback health checks
+    # Verify simulation port is FREE before starting mock HTTP server
+    $existingListeners = @(Get-NetTCPConnection -LocalPort $SimPort -State Listen -ErrorAction SilentlyContinue)
+    if ($existingListeners.Count -gt 0) {
+        $busyPids = ($existingListeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ", "
+        throw "BLOCKED: Simulation port $SimPort is already in use by PID(s): $busyPids"
+    }
+
+    # Start isolated local HTTP server and confirm listener belongs to spawned mock HTTP process
     $serverScript = Join-Path $sandbox "sim-http-server.js"
     New-MockWebServerScript -Path $serverScript
     $simServerProc = Start-Process -FilePath "node" -ArgumentList @($serverScript, "$SimPort", $modeFile) -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 2
+    $simListeners = @(Get-NetTCPConnection -LocalPort $SimPort -State Listen -ErrorAction Stop)
+    $ownedBySim = $simListeners | Where-Object { [int]$_.OwningProcess -eq [int]$simServerProc.Id } | Select-Object -First 1
+    if (-not $ownedBySim) {
+        throw "BLOCKED: Simulation port $SimPort is not owned by spawned mock HTTP PID $($simServerProc.Id)."
+    }
 
-    $env:PATH = "$shimDir;$origPath"
+    $env:PATH = "$shimDir;$($savedEnv['PATH'])"
 
     # =========================================================================
     # SCENARIO 1: SUCCESSFUL STAGING WITH -SkipLiveCutover
@@ -354,6 +377,16 @@ try {
     Write-Host "`n=== SCENARIO 1: SUCCESSFUL STAGING (-SkipLiveCutover) ==="
     $f1 = New-SimFixture -ScenarioName "s1-skip-cutover" -ServerPid $simServerProc.Id -ModeFile $modeFile
     Write-MockShims -Fixture $f1
+
+    # Fail closed if pm2, npm, or npx do NOT resolve exclusively to disposable mock shims
+    foreach ($tool in @("pm2", "npm", "npx")) {
+        $resolvedSrc = (Get-Command $tool -ErrorAction Stop).Source
+        if (-not $resolvedSrc.StartsWith($shimDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "BLOCKED: Tool '$tool' resolved outside mock shimDir: $resolvedSrc"
+        }
+        Assert-True ($resolvedSrc.StartsWith($shimDir, [System.StringComparison]::OrdinalIgnoreCase)) "Tool '$tool' resolves exclusively to mock shim ($resolvedSrc)"
+    }
+
     $env:SIM_PM2_LOG = $f1.Pm2Log
     $env:SIM_PM2_STATE = $f1.Pm2StateFile
     $env:SIM_NPM_LOG = $f1.NpmLog
@@ -379,6 +412,7 @@ try {
 
     $m1 = Get-Content (Get-ChildItem $f1.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
     Assert-True ($m1.status -eq "STAGING_BUILD_VERIFIED") "Manifest status is STAGING_BUILD_VERIFIED"
+    Assert-True ($m1.snapshotVerified -eq $true) "Pre-cutover snapshotVerified is true"
     Assert-True ($m1.liveCutoverStarted -eq $false) "liveCutoverStarted is false"
     $pm2Calls1 = Get-Content $f1.Pm2Log -Raw
     Assert-True ($pm2Calls1 -notmatch "stop") "pm2 stop was NEVER called on -SkipLiveCutover"
@@ -439,6 +473,7 @@ try {
     $env:SIM_MODE_FILE = $modeFile
     $env:SIM_FAIL_STAGING = "0"
 
+    $preMarkerHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\marker.txt")
     $preBuildIdHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")
     $preChunkHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")
     $preDistIndexHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")
@@ -459,7 +494,9 @@ try {
 
     $m3 = Get-Content (Get-ChildItem $f3.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
     Assert-True ($m3.status -eq "ROLLBACK_COMPLETE") "Manifest status is ROLLBACK_COMPLETE"
+    Assert-True ([bool]$m3.originalError) "Manifest preserved originalError context"
     Assert-True (((& git -C $f3.LiveRepo rev-parse HEAD).Trim()) -eq $f3.BaselineSha) "Live Git HEAD restored to baseline"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\marker.txt")) -eq $preMarkerHash3) "Rolled-back apps/web/marker.txt SHA256 matches pre-cutover exact hash"
     Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash3) "Rolled-back .next/BUILD_ID SHA256 matches pre-cutover exact hash"
     Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")) -eq $preChunkHash3) "Rolled-back .next chunk SHA256 matches pre-cutover exact hash"
     Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash3) "Rolled-back dist/index.js SHA256 matches pre-cutover exact hash"
@@ -470,15 +507,18 @@ try {
     $npmCalls3 = Get-Content $f3.NpmLog -Raw
     Assert-True ($npmCalls3 -notmatch [regex]::Escape($f3.LiveRepo)) "ZERO npm/prisma commands executed in live directory (zero-rebuild rollback confirmed)"
 
-    # Verify ONLY ahh-wfm-web-dev was stopped/started (mobile & workers untouched)
+    # Verify ONLY ahh-wfm-web-dev was stopped/started (mobile & workers untouched, no pm2 restart all)
     $pm2Lines3 = Get-Content $f3.Pm2Log
     $nonWebAction = $pm2Lines3 | Where-Object { ($_ -match "^(stop|start|restart)") -and ($_ -notmatch "ahh-wfm-web-dev") }
     Assert-True (-not $nonWebAction) "ONLY ahh-wfm-web-dev was stopped/started; mobile & workers untouched"
+    Assert-True (($pm2Lines3 -join "`n") -notmatch "restart all") "pm2 restart all was NEVER invoked"
 
     Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS PASSED ==="
     exit 0
 } finally {
-    $env:PATH = $origPath
+    foreach ($v in $trackedEnvVars) {
+        [System.Environment]::SetEnvironmentVariable($v, $savedEnv[$v], "Process")
+    }
     if ($simServerProc -and -not $simServerProc.HasExited) {
         Stop-Process -Id $simServerProc.Id -Force -ErrorAction SilentlyContinue
     }

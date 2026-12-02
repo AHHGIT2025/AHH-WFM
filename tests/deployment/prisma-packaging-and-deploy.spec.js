@@ -361,4 +361,37 @@ exports.prisma = new PrismaClient();
     expect(text).toContain('"USERNAME": "SIM-HOST$"');
     expect(text).not.toContain("10.10.50.24");
   });
+
+  test("15. P0 regression: deploy-web-staged.ps1 never calls terminating Write-Error under ErrorActionPreference=Stop, preserves originalError, and verifies pre-cutover snapshot before PM2 stop", () => {
+    const script = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "deploy-web-staged.ps1"),
+      "utf8"
+    );
+    // P0 defect guard: Write-Error under $ErrorActionPreference = "Stop" would abort catch before Invoke-ZeroRebuildRollback
+    expect(script).not.toMatch(/\bWrite-Error\b/i);
+    expect(script).toContain('[Console]::Error.WriteLine("Deployment error: $errMsg")');
+    expect(script).toContain("Invoke-ZeroRebuildRollback -BaselineOtherProcesses $baselineOtherProcesses -OriginalError $errMsg");
+    expect(script).toContain('Save-Manifest -Status "ROLLBACK_FAILED" -ErrorMessage $combinedErr -OriginalError $OriginalError');
+
+    // Pre-cutover snapshot SHA-256 verification must precede pm2 stop
+    const snapVerifyIdx = script.indexOf("$manifest.snapshotVerified = $true");
+    const cutoverCheckIdx = script.indexOf("if (-not $manifest.snapshotVerified)");
+    const mainStopIdx = script.indexOf('Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("stop", $Pm2ProcessName)', cutoverCheckIdx);
+    expect(snapVerifyIdx).toBeGreaterThan(-1);
+    expect(cutoverCheckIdx).toBeGreaterThan(snapVerifyIdx);
+    expect(mainStopIdx).toBeGreaterThan(cutoverCheckIdx);
+  });
+
+  test("16. simulate-staged-deploy-local.ps1 enforces exclusive shim resolution, free-port & PID ownership, disposable sandbox path guard, and full env var restoration", () => {
+    const sim = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
+      "utf8"
+    );
+    expect(sim).toContain("Apps\\\\AHH-WFM");
+    expect(sim).toContain("Get-Command $tool -ErrorAction Stop");
+    expect(sim).toContain("Simulation port $SimPort is already in use");
+    expect(sim).toContain("[int]$_.OwningProcess -eq [int]$simServerProc.Id");
+    expect(sim).toContain('[System.Environment]::SetEnvironmentVariable($v, $savedEnv[$v], "Process")');
+    expect(sim).toContain("pm2 restart all was NEVER invoked");
+  });
 });
