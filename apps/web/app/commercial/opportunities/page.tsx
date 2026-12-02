@@ -631,7 +631,15 @@ export default function OpportunitiesPage() {
                 ) : (
                   cases.map((c) => (
                     <tr key={c.id} className="hover:bg-surface-container-lowest/50 transition-colors">
-                      <td className="py-2.5 px-3 font-semibold text-on-surface">{c.title}</td>
+                      <td className="py-2.5 px-3">
+                        <button
+                          type="button"
+                          onClick={() => setDetailCase(c)}
+                          className="text-left font-semibold text-on-surface hover:text-secondary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary focus-visible:ring-offset-1 rounded-sm transition-colors cursor-pointer"
+                        >
+                          {c.title}
+                        </button>
+                      </td>
                       <td className="py-2.5 px-3 font-medium">{c.clientDisplayName || c.prospectClient?.name || c.existingClient?.name || "Client not linked"}</td>
                       <td className="py-2.5 px-3">{c.operationType || "SECURITY_GUARDING"}</td>
                       <td className="py-2.5 px-3">{getLifecycleBadge(c.lifecycle)}</td>
