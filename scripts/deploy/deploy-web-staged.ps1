@@ -174,7 +174,7 @@ function Get-DescendantPids {
             }
         }
     }
-    return , $pidList.ToArray()
+    return $pidList.ToArray()
 }
 
 function Assert-WebHealthAndOwnership {
@@ -201,8 +201,8 @@ function Assert-WebHealthAndOwnership {
         }
     }
 
-    # Verify listening port OwningProcess belongs to ahh-wfm-web-dev or its descendant child process (safe for single-PID and parent-child trees)
-    $allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))
+    # Verify listening port OwningProcess belongs to ahh-wfm-web-dev or its descendant child process (flat [int[]] safe for single-PID and parent-child trees)
+    [int[]]$allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))
     $listeners = @(Get-NetTCPConnection -LocalPort $HealthPort -State Listen -ErrorAction Stop)
     $matchedListener = $listeners | Where-Object { $allowedPids -contains ([int]$_.OwningProcess) } | Select-Object -First 1
     if (-not $matchedListener) {

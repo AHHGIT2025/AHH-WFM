@@ -524,15 +524,27 @@ try {
     Assert-True (($pm2Lines3 -join "`n") -notmatch "restart all") "pm2 restart all was NEVER invoked"
 
     # =========================================================================
-    # SCENARIO 4 (UNIT): SINGLE-PID & PARENT-CHILD PID HIERARCHY OWNERSHIP CHECK
+    # SCENARIO 4 (EXECUTABLE): REAL Get-DescendantPids SINGLE-PID & PARENT-CHILD CHECK
     # =========================================================================
-    Write-Host "`n=== PID HIERARCHY UNIT VERIFICATION (SINGLE-PID + PARENT-CHILD) ==="
-    $singlePidList = @([int]$simServerProc.Id)
-    Assert-True ($singlePidList.Count -eq 1 -and ($singlePidList -contains [int]$simServerProc.Id)) "Single-PID collection preserves array semantics with -contains"
-    $parentChildList = @([int]$PID, [int]$simServerProc.Id)
-    Assert-True ($parentChildList.Count -eq 2 -and ($parentChildList -contains [int]$simServerProc.Id)) "Parent-child PID collection matches descendant listener PID with -contains"
+    Write-Host "`n=== REAL Get-DescendantPids VERIFICATION (SINGLE-PID + PARENT-CHILD) ==="
+    $parseErrs = $null
+    $deployAst = [System.Management.Automation.Language.Parser]::ParseFile($deployScript, [ref]$null, [ref]$parseErrs)
+    Assert-True ($parseErrs.Count -eq 0) "deploy-web-staged.ps1 parsed cleanly with 0 AST errors"
+    $fnAst = $deployAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Get-DescendantPids" }, $true)
+    Assert-True ($null -ne $fnAst) "Located real Get-DescendantPids function definition in deploy-web-staged.ps1"
+    Invoke-Expression $fnAst.Extent.Text
 
-    Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS + PID CHECKS PASSED ==="
+    # Case A: Direct single-PID listener ($simServerProc.Id has no child processes)
+    [int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))
+    Assert-True ($singlePids.Count -eq 1) "Real Get-DescendantPids returns flat count=1 for single-PID process ($($simServerProc.Id))"
+    Assert-True (($singlePids[0] -is [int]) -and ($singlePids -contains [int]$simServerProc.Id)) "Real Get-DescendantPids flat [int[]] matches direct listener PID via -contains"
+
+    # Case B: Parent-child process hierarchy ($PID spawned $simServerProc.Id via Start-Process)
+    [int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))
+    Assert-True ($parentChildPids.Count -ge 2) "Real Get-DescendantPids returns >=2 PIDs for parent process ($PID)"
+    Assert-True (($parentChildPids -contains [int]$PID) -and ($parentChildPids -contains [int]$simServerProc.Id)) "Real Get-DescendantPids flat [int[]] matches both parent ($PID) and child listener ($($simServerProc.Id)) via -contains"
+
+    Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS + REAL PID CHECKS PASSED ==="
     exit 0
 } finally {
     foreach ($v in $trackedEnvVars) {

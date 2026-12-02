@@ -411,14 +411,15 @@ exports.prisma = new PrismaClient();
     expect(sim).toContain("packages/database/src/generated/");
   });
 
-  test("18. deploy-web-staged.ps1 prevents single-PID unrolling and validates complete .next file-inventory SHA-256 in both snapshot and rollback", () => {
+  test("18. deploy-web-staged.ps1 returns flat int[] from Get-DescendantPids (no unary comma nesting), validates complete .next SHA-256 in snapshot & rollback, and simulation exercises real Get-DescendantPids", () => {
     const script = fs.readFileSync(
       path.join(REPO_ROOT, "scripts", "deploy", "deploy-web-staged.ps1"),
       "utf8"
     );
-    // Single-PID safety: no .Contains() on unrolled HashSet; explicit array return + @() + -contains
-    expect(script).toContain("return , $pidList.ToArray()");
-    expect(script).toContain("$allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))");
+    // Flat int[] safety: NO unary comma nesting (`return , `), explicit [int[]]$allowedPids + -contains
+    expect(script).toContain("return $pidList.ToArray()");
+    expect(script).not.toMatch(/return\s*,\s*\$pidList/);
+    expect(script).toContain("[int[]]$allowedPids = @(Get-DescendantPids -RootPid ([int]$webProc.pid))");
     expect(script).toContain("$allowedPids -contains ([int]$_.OwningProcess)");
     expect(script).not.toContain("$allowedPids.Contains(");
 
@@ -428,5 +429,14 @@ exports.prisma = new PrismaClient();
     expect(script).toContain('Assert-DirectoryMatchesManifest -RootDir $snapshotDir -ExpectedManifest $liveNextManifest -Label "pre-cutover .next snapshot"');
     expect(script).toContain('Assert-DirectoryMatchesManifest -RootDir $liveNextDir -ExpectedManifest $liveNextManifest -Label "post-rollback .next"');
     expect(script).toContain("pre-cutover-hashes-$shortBaseline-$timestamp.json");
+
+    // Simulation harness must extract & execute the real Get-DescendantPids function on single-PID and parent-child trees
+    const sim = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
+      "utf8"
+    );
+    expect(sim).toContain('$n.Name -eq "Get-DescendantPids"');
+    expect(sim).toContain("[int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))");
+    expect(sim).toContain("[int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))");
   });
 });
