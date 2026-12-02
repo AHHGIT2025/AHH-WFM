@@ -194,6 +194,13 @@ function Invoke-ZeroRebuildRollback {
         Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("stop", $Pm2ProcessName) -Label "pm2 stop (rollback)"
         Invoke-CheckedCommand -FilePath "git" -ArgumentList @("-C", $LiveRepo, "checkout", "--detach", $ExpectedBaselineSha) -Label "git checkout baseline"
 
+        if ((Test-Path $snapshotDbDistIndex) -and (Test-Path (Split-Path $liveDbDistIndex))) {
+            Copy-Item -Force -Path $snapshotDbDistIndex -Destination $liveDbDistIndex
+        }
+        if ((Test-Path $snapshotDbDistDts) -and (Test-Path (Split-Path $liveDbDistDts))) {
+            Copy-Item -Force -Path $snapshotDbDistDts -Destination $liveDbDistDts
+        }
+
         if (Test-Path $liveNextDir) {
             Remove-Item -Recurse -Force $liveNextDir
         }
@@ -361,12 +368,6 @@ try {
     $errMsg = $_.Exception.Message
     Write-Error "Deployment error: $errMsg"
     if ($manifest.liveCutoverStarted) {
-        if ((Test-Path $snapshotDbDistIndex) -and (Test-Path (Split-Path $liveDbDistIndex))) {
-            Copy-Item -Force -Path $snapshotDbDistIndex -Destination $liveDbDistIndex -ErrorAction SilentlyContinue
-        }
-        if ((Test-Path $snapshotDbDistDts) -and (Test-Path (Split-Path $liveDbDistDts))) {
-            Copy-Item -Force -Path $snapshotDbDistDts -Destination $liveDbDistDts -ErrorAction SilentlyContinue
-        }
         Invoke-ZeroRebuildRollback -BaselineOtherProcesses $baselineOtherProcesses
     } else {
         Save-Manifest -Status "STAGING_FAILED_LIVE_UNTOUCHED" -ErrorMessage $errMsg

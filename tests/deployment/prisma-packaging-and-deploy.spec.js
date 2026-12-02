@@ -346,4 +346,19 @@ exports.prisma = new PrismaClient();
     expect(text).toMatch(/if\s*\(\$SkipLiveCutover\)\s*\{[\s\S]*?\}\s*else\s*\{/);
     expect(text).toMatch(/\}\s*catch\s*\{[\s\S]*?\}\s*finally\s*\{/);
   });
+
+  test("14. simulate-staged-deploy-local.ps1 is pure 7-bit ASCII, blocks execution on SERVER host, and verifies all 3 Gate 2C-C scenarios", () => {
+    const simPath = path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1");
+    const rawBuf = fs.readFileSync(simPath);
+    expect(rawBuf.findIndex((b) => b >= 0x80)).toBe(-1);
+
+    const text = rawBuf.toString("ascii");
+    expect(text).toContain('if ($env:COMPUTERNAME -ieq "AHH-WFM-SERV")');
+    expect(text).toContain("STAGING_BUILD_VERIFIED");
+    expect(text).toContain("STAGING_FAILED_LIVE_UNTOUCHED");
+    expect(text).toContain("ROLLBACK_COMPLETE");
+    expect(text).toContain('"username": "svc_wfm"');
+    expect(text).toContain('"USERNAME": "SIM-HOST$"');
+    expect(text).not.toContain("10.10.50.24");
+  });
 });

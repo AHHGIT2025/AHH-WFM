@@ -1,0 +1,488 @@
+<#
+.SYNOPSIS
+    AHH WFM - Isolated Windows LOCAL Simulation Harness for deploy-web-staged.ps1 (Gate 2C-C).
+.DESCRIPTION
+    Tests the real scripts/deploy/deploy-web-staged.ps1 end-to-end inside an isolated temp sandbox:
+      1. Scenario 1: Successful staging build with -SkipLiveCutover (live untouched, pm2 never stopped).
+      2. Scenario 2: Deliberate staging failure (live untouched, pm2 never stopped, STAGING_FAILED_LIVE_UNTOUCHED).
+      3. Scenario 3: Deliberate post-cutover HTTP failure -> automatic zero-rebuild rollback verified by exact SHA-256 hashes
+                     with 0 rebuilds during rollback, port-PID ownership check, case-variant PM2 keys (username/USERNAME),
+                     and zero impact on mobile or worker PM2 processes (ROLLBACK_COMPLETE).
+.NOTES
+    RUN ON LOCAL ONLY. NEVER touches real SERVER, real PM2, real database, or live application directories.
+#>
+[CmdletBinding()]
+param(
+    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
+    [int]$SimPort = 39200,
+    [switch]$KeepSandbox
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# Hard safety guard: never run simulation on SERVER host
+if ($env:COMPUTERNAME -ieq "AHH-WFM-SERV") {
+    throw "BLOCKED: simulate-staged-deploy-local.ps1 must NEVER be executed on SERVER (AHH-WFM-SERV)."
+}
+
+$deployScript = Join-Path $RepoRoot "scripts\deploy\deploy-web-staged.ps1"
+$parsePm2Script = Join-Path $RepoRoot "scripts\deploy\parse-pm2-jlist.js"
+$verifyPrismaScript = Join-Path $RepoRoot "scripts\verify-prisma-engine.js"
+$copyClientScript = Join-Path $RepoRoot "packages\database\scripts\copy-generated-client.js"
+
+foreach ($req in @($deployScript, $parsePm2Script, $verifyPrismaScript, $copyClientScript)) {
+    if (-not (Test-Path $req)) {
+        throw "Required file missing: $req"
+    }
+}
+
+$ts = Get-Date -Format "yyyyMMdd-HHmmss"
+$sandbox = Join-Path $env:TEMP "ahh-wfm-gate2cc-sim-$ts"
+$shimDir = Join-Path $sandbox "shims"
+$simServerProc = $null
+
+function Get-Sha256 {
+    param([string]$Path)
+    return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) {
+        throw "ASSERTION FAILED: $Message"
+    }
+    Write-Host "  [PASS] $Message"
+}
+
+function New-MockWebServerScript {
+    param([string]$Path)
+    $code = @'
+const http = require("http");
+const fs = require("fs");
+const port = parseInt(process.argv[2], 10);
+const modeFile = process.argv[3];
+
+const server = http.createServer((req, res) => {
+  let mode = "HEALTHY";
+  try {
+    mode = fs.readFileSync(modeFile, "utf8").trim();
+  } catch (_) {}
+
+  if (mode === "FAIL_CUTOVER") {
+    res.writeHead(500, { "Content-Type": "text/plain" });
+    res.end("Simulated cutover failure");
+    return;
+  }
+
+  if (req.url === "/login") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end("<html><body>Login OK</body></html>");
+    return;
+  }
+  if (req.url === "/api/v1/commercial/opportunities") {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Unauthorized" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end("Not found");
+});
+
+server.listen(port, "127.0.0.1", () => {
+  console.log("SIM_SERVER_READY:" + port);
+});
+'@
+    Set-Content -Path $Path -Value $code -Encoding ASCII
+}
+
+function New-SimFixture {
+    param(
+        [string]$ScenarioName,
+        [int]$ServerPid,
+        [string]$ModeFile,
+        [switch]$FailStagingBuild
+    )
+    $root = Join-Path $sandbox $ScenarioName
+    $originRepo = Join-Path $root "origin.git"
+    $liveRepo = Join-Path $root "live"
+    $stagingRoot = Join-Path $root "staging"
+    $backupRoot = Join-Path $root "backups"
+    $pm2Log = Join-Path $root "pm2-calls.log"
+    $npmLog = Join-Path $root "npm-calls.log"
+    $pm2StateFile = Join-Path $root "pm2-state.json"
+
+    New-Item -ItemType Directory -Force -Path $root, $stagingRoot, $backupRoot | Out-Null
+
+    # Create bare origin + baseline commit + target commit
+    & git init --bare $originRepo | Out-Null
+    & git clone $originRepo $liveRepo 2>$null | Out-Null
+    & git -C $liveRepo config user.email "sim@ahh.local"
+    & git -C $liveRepo config user.name "AHH Sim"
+
+    # Copy real scripts into mock repo so deploy-web-staged.ps1 runs real verifiers
+    $dirs = @(
+        "apps\web",
+        "packages\database\prisma",
+        "packages\database\scripts",
+        "packages\database\src",
+        "scripts\deploy"
+    )
+    foreach ($d in $dirs) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $liveRepo $d) | Out-Null
+    }
+    Copy-Item -Force $deployScript (Join-Path $liveRepo "scripts\deploy\deploy-web-staged.ps1")
+    Copy-Item -Force $parsePm2Script (Join-Path $liveRepo "scripts\deploy\parse-pm2-jlist.js")
+    Copy-Item -Force $verifyPrismaScript (Join-Path $liveRepo "scripts\verify-prisma-engine.js")
+    Copy-Item -Force $copyClientScript (Join-Path $liveRepo "packages\database\scripts\copy-generated-client.js")
+    Set-Content -Path (Join-Path $liveRepo "package-lock.json") -Value "{}" -Encoding ASCII
+    Set-Content -Path (Join-Path $liveRepo "packages\database\prisma\schema.prisma") -Value "datasource db { provider = `"mysql`" }" -Encoding ASCII
+    Set-Content -Path (Join-Path $liveRepo "apps\web\marker.txt") -Value "baseline-v1" -Encoding ASCII
+
+    & git -C $liveRepo add .
+    & git -C $liveRepo commit -m "sim: baseline commit" | Out-Null
+    & git -C $liveRepo branch -M sim-r4
+    & git -C $liveRepo push -u origin sim-r4 2>$null | Out-Null
+    $baselineSha = (& git -C $liveRepo rev-parse HEAD).Trim()
+
+    # Create target commit (zero prisma or lockfile diff)
+    Set-Content -Path (Join-Path $liveRepo "apps\web\marker.txt") -Value "target-v2" -Encoding ASCII
+    & git -C $liveRepo add apps/web/marker.txt
+    & git -C $liveRepo commit -m "sim: target R4 UI commit" | Out-Null
+    & git -C $liveRepo push origin sim-r4 2>$null | Out-Null
+    $targetSha = (& git -C $liveRepo rev-parse HEAD).Trim()
+
+    # Reset live repo back to baselineSha
+    & git -C $liveRepo checkout --detach $baselineSha 2>$null | Out-Null
+
+    # Seed untracked live runtime artifacts (.next, dist/index.js, dist/index.d.ts, generated client + DLL)
+    $liveNext = Join-Path $liveRepo "apps\web\.next"
+    $liveNextServer = Join-Path $liveNext "server\chunks"
+    $liveSrcGen = Join-Path $liveRepo "packages\database\src\generated\client"
+    $liveDistGen = Join-Path $liveRepo "packages\database\dist\generated\client"
+    New-Item -ItemType Directory -Force -Path $liveNextServer, (Join-Path $liveSrcGen "runtime"), (Join-Path $liveDistGen "runtime") | Out-Null
+
+    Set-Content -Path (Join-Path $liveNext "BUILD_ID") -Value "baseline-build-001" -Encoding ASCII
+    Set-Content -Path (Join-Path $liveNextServer "app.js") -Value "module.exports = 'baseline-v1';" -Encoding ASCII
+
+    foreach ($g in @($liveSrcGen, $liveDistGen)) {
+        Set-Content -Path (Join-Path $g "index.js") -Value "const config = {}; config.dirname = 'D:\\Apps\\AHH-WFM\\dev\\packages\\database\\dist\\generated\\client'; class PrismaClient {} module.exports = { PrismaClient, Prisma: {} };" -Encoding ASCII
+        Set-Content -Path (Join-Path $g "index.d.ts") -Value "export class PrismaClient {}" -Encoding ASCII
+        Set-Content -Path (Join-Path $g "default.js") -Value "module.exports = require('./index.js');" -Encoding ASCII
+        Set-Content -Path (Join-Path $g "default.d.ts") -Value "export * from './index';" -Encoding ASCII
+        Set-Content -Path (Join-Path $g "package.json") -Value '{"name":".prisma/client"}' -Encoding ASCII
+        Set-Content -Path (Join-Path $g "schema.prisma") -Value 'datasource db { provider = "mysql" }' -Encoding ASCII
+        Set-Content -Path (Join-Path $g "runtime\library.js") -Value "module.exports = {};" -Encoding ASCII
+        Set-Content -Path (Join-Path $g "query_engine-windows.dll.node") -Value "SIM-WIN-ENGINE-DLL-V522-IDENTICAL" -Encoding ASCII
+    }
+
+    $distIndexCode = @'
+const fs = require("fs");
+const path = require("path");
+const { PrismaClient } = require("./generated/client/index.js");
+function resolveLocalQueryEngineLibrary(baseDir = __dirname) {
+  const p = path.join(baseDir, "generated", "client", "query_engine-windows.dll.node");
+  if (fs.existsSync(p)) { process.env.PRISMA_QUERY_ENGINE_LIBRARY = p; return p; }
+  return null;
+}
+resolveLocalQueryEngineLibrary(__dirname);
+exports.resolveLocalQueryEngineLibrary = resolveLocalQueryEngineLibrary;
+exports.prisma = new PrismaClient();
+exports.__simVersion = "baseline-dist-index-v1";
+'@
+    Set-Content -Path (Join-Path $liveRepo "packages\database\dist\index.js") -Value $distIndexCode -Encoding ASCII
+    Set-Content -Path (Join-Path $liveRepo "packages\database\dist\index.d.ts") -Value "export const prisma: any; // baseline-v1" -Encoding ASCII
+
+    # Write mock PM2 jlist state WITH Windows duplicate-case env keys (username + USERNAME) + 6 named processes
+    $pm2Json = @"
+[
+  {
+    "name": "ahh-wfm-web-dev",
+    "pid": $ServerPid,
+    "pm_id": 0,
+    "pm2_env": {
+      "status": "online",
+      "restart_time": 1,
+      "pm_uptime": 1730000000000,
+      "pm_cwd": "D:\\Apps\\AHH-WFM\\dev",
+      "pm_exec_path": "D:\\Apps\\AHH-WFM\\dev\\start-web-dev.js",
+      "env": {
+        "username": "svc_wfm",
+        "USERNAME": "SIM-HOST$",
+        "DATABASE_URL": "mysql://sim:hidden@127.0.0.1:3306/sim"
+      }
+    }
+  },
+  { "name": "ahh-wfm-mobile-dev", "pid": 9001, "pm_id": 1, "pm2_env": { "status": "online", "restart_time": 0, "pm_uptime": 1730000000001, "env": { "username": "svc", "USERNAME": "SIM$" } } },
+  { "name": "ahh-wfm-manpower-reconciliation-worker-dev", "pid": 9002, "pm_id": 2, "pm2_env": { "status": "online", "restart_time": 0, "pm_uptime": 1730000000002, "env": { "username": "svc", "USERNAME": "SIM$" } } },
+  { "name": "ahh-wfm-secfac-evaluation-worker-dev", "pid": 9003, "pm_id": 3, "pm2_env": { "status": "online", "restart_time": 0, "pm_uptime": 1730000000003, "env": { "username": "svc", "USERNAME": "SIM$" } } },
+  { "name": "ahh-wfm-secfac-monitoring-worker-dev", "pid": 9004, "pm_id": 4, "pm2_env": { "status": "online", "restart_time": 0, "pm_uptime": 1730000000004, "env": { "username": "svc", "USERNAME": "SIM$" } } },
+  { "name": "ahh-wfm-secfac-notification-worker-dev", "pid": 9005, "pm_id": 5, "pm2_env": { "status": "online", "restart_time": 0, "pm_uptime": 1730000000005, "env": { "username": "svc", "USERNAME": "SIM$" } } }
+]
+"@
+    Set-Content -Path $pm2StateFile -Value $pm2Json -Encoding ASCII
+
+    return @{
+        Root = $root
+        LiveRepo = $liveRepo
+        StagingRoot = $stagingRoot
+        BackupRoot = $backupRoot
+        BaselineSha = $baselineSha
+        TargetSha = $targetSha
+        Pm2Log = $pm2Log
+        NpmLog = $npmLog
+        Pm2StateFile = $pm2StateFile
+        FailStagingBuild = [bool]$FailStagingBuild
+        ModeFile = $ModeFile
+    }
+}
+
+function Write-MockShims {
+    param([hashtable]$Fixture)
+    New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+
+    # Mock pm2.cmd (logs all calls, serves jlist, switches HTTP mode on start during cutover/rollback)
+    $pm2Js = Join-Path $shimDir "mock-pm2.js"
+    $pm2JsCode = @'
+const fs = require("fs");
+const args = process.argv.slice(2);
+const logFile = process.env.SIM_PM2_LOG;
+const stateFile = process.env.SIM_PM2_STATE;
+const modeFile = process.env.SIM_MODE_FILE;
+fs.appendFileSync(logFile, args.join(" ") + "\n", "utf8");
+
+if (args[0] === "jlist") {
+  process.stdout.write(fs.readFileSync(stateFile, "utf8"));
+  process.exit(0);
+}
+if (args[0] === "start" && modeFile) {
+  const cur = fs.existsSync(modeFile) ? fs.readFileSync(modeFile, "utf8").trim() : "HEALTHY";
+  if (cur === "ARM_FAIL_ON_FIRST_START") {
+    fs.writeFileSync(modeFile, "FAIL_CUTOVER", "utf8");
+  } else if (cur === "FAIL_CUTOVER") {
+    fs.writeFileSync(modeFile, "HEALTHY", "utf8");
+  }
+}
+process.exit(0);
+'@
+    Set-Content -Path $pm2Js -Value $pm2JsCode -Encoding ASCII
+    Set-Content -Path (Join-Path $shimDir "pm2.cmd") -Value "@echo off`r`nnode `"$pm2Js`" %*`r`n" -Encoding ASCII
+
+    # Mock npm.cmd & npx.cmd (logs every call, builds mock staging artifacts without touching live)
+    $npmJs = Join-Path $shimDir "mock-npm.js"
+    $npmJsCode = @'
+const fs = require("fs");
+const path = require("path");
+const args = process.argv.slice(2);
+const cwd = process.cwd();
+fs.appendFileSync(process.env.SIM_NPM_LOG, args.join(" ") + " @ " + cwd + "\n", "utf8");
+
+if (args[0] === "ci") {
+  process.exit(0);
+}
+if (args[0] === "prisma" && args[1] === "generate") {
+  const srcGen = path.join(cwd, "packages", "database", "src", "generated", "client");
+  fs.mkdirSync(path.join(srcGen, "runtime"), { recursive: true });
+  fs.writeFileSync(path.join(srcGen, "index.js"), "const config = {}; config.dirname = " + JSON.stringify(srcGen) + "; class PrismaClient {} module.exports = { PrismaClient, Prisma: {} };");
+  fs.writeFileSync(path.join(srcGen, "index.d.ts"), "export class PrismaClient {}");
+  fs.writeFileSync(path.join(srcGen, "default.js"), "module.exports = require('./index.js');");
+  fs.writeFileSync(path.join(srcGen, "default.d.ts"), "export * from './index';");
+  fs.writeFileSync(path.join(srcGen, "package.json"), '{"name":".prisma/client"}');
+  fs.writeFileSync(path.join(srcGen, "schema.prisma"), 'datasource db { provider = "mysql" }');
+  fs.writeFileSync(path.join(srcGen, "runtime", "library.js"), "module.exports = {};");
+  const dllVal = process.env.SIM_FAIL_STAGING === "1" ? "MISMATCHED-DLL" : "SIM-WIN-ENGINE-DLL-V522-IDENTICAL";
+  fs.writeFileSync(path.join(srcGen, "query_engine-windows.dll.node"), dllVal);
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "build:database") {
+  const { syncGeneratedClient } = require(path.join(cwd, "packages", "database", "scripts", "copy-generated-client.js"));
+  syncGeneratedClient({
+    srcDir: path.join(cwd, "packages", "database", "src", "generated", "client"),
+    dstDir: path.join(cwd, "packages", "database", "dist", "generated", "client"),
+    label: "sim-build:database",
+    silent: true
+  });
+  const distIndex = `const fs = require("fs");
+const path = require("path");
+const { PrismaClient } = require("./generated/client/index.js");
+function resolveLocalQueryEngineLibrary(baseDir = __dirname) {
+  const p = path.join(baseDir, "generated", "client", "query_engine-windows.dll.node");
+  if (fs.existsSync(p)) { process.env.PRISMA_QUERY_ENGINE_LIBRARY = p; return p; }
+  return null;
+}
+resolveLocalQueryEngineLibrary(__dirname);
+exports.resolveLocalQueryEngineLibrary = resolveLocalQueryEngineLibrary;
+exports.prisma = new PrismaClient();
+exports.__simVersion = "target-dist-index-v2";
+`;
+  fs.writeFileSync(path.join(cwd, "packages", "database", "dist", "index.js"), distIndex);
+  fs.writeFileSync(path.join(cwd, "packages", "database", "dist", "index.d.ts"), "export const prisma: any; // target-v2");
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "build") {
+  const nextDir = path.join(cwd, "apps", "web", ".next", "server", "chunks");
+  fs.mkdirSync(nextDir, { recursive: true });
+  fs.writeFileSync(path.join(cwd, "apps", "web", ".next", "BUILD_ID"), "target-build-002");
+  fs.writeFileSync(path.join(nextDir, "app.js"), "const db = require('@ahh-wfm/database'); module.exports = 'target-v2';");
+  process.exit(0);
+}
+process.exit(0);
+'@
+    Set-Content -Path $npmJs -Value $npmJsCode -Encoding ASCII
+    Set-Content -Path (Join-Path $shimDir "npm.cmd") -Value "@echo off`r`nnode `"$npmJs`" %*`r`n" -Encoding ASCII
+    Set-Content -Path (Join-Path $shimDir "npx.cmd") -Value "@echo off`r`nnode `"$npmJs`" %*`r`n" -Encoding ASCII
+}
+
+$origPath = $env:PATH
+
+try {
+    New-Item -ItemType Directory -Force -Path $sandbox, $shimDir | Out-Null
+    $modeFile = Join-Path $sandbox "http-mode.txt"
+    Set-Content -Path $modeFile -Value "HEALTHY" -Encoding ASCII
+
+    # Start isolated local HTTP server for port-PID ownership & rollback health checks
+    $serverScript = Join-Path $sandbox "sim-http-server.js"
+    New-MockWebServerScript -Path $serverScript
+    $simServerProc = Start-Process -FilePath "node" -ArgumentList @($serverScript, "$SimPort", $modeFile) -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 2
+
+    $env:PATH = "$shimDir;$origPath"
+
+    # =========================================================================
+    # SCENARIO 1: SUCCESSFUL STAGING WITH -SkipLiveCutover
+    # =========================================================================
+    Write-Host "`n=== SCENARIO 1: SUCCESSFUL STAGING (-SkipLiveCutover) ==="
+    $f1 = New-SimFixture -ScenarioName "s1-skip-cutover" -ServerPid $simServerProc.Id -ModeFile $modeFile
+    Write-MockShims -Fixture $f1
+    $env:SIM_PM2_LOG = $f1.Pm2Log
+    $env:SIM_PM2_STATE = $f1.Pm2StateFile
+    $env:SIM_NPM_LOG = $f1.NpmLog
+    $env:SIM_MODE_FILE = $modeFile
+    $env:SIM_FAIL_STAGING = "0"
+
+    $preBuildIdHash = Get-Sha256 (Join-Path $f1.LiveRepo "apps\web\.next\BUILD_ID")
+    $preDistIndexHash = Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\index.js")
+    $preDllHash = Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $f1.LiveRepo "scripts\deploy\deploy-web-staged.ps1") `
+        -ExpectedBaselineSha $f1.BaselineSha `
+        -TargetSha $f1.TargetSha `
+        -Branch "sim-r4" `
+        -LiveRepo $f1.LiveRepo `
+        -StagingRoot $f1.StagingRoot `
+        -BackupRoot $f1.BackupRoot `
+        -ExpectedHost $env:COMPUTERNAME `
+        -HealthPort $SimPort `
+        -LanHost "127.0.0.1" `
+        -SkipLiveCutover
+    Assert-True ($LASTEXITCODE -eq 0) "Scenario 1 exited with code 0"
+
+    $m1 = Get-Content (Get-ChildItem $f1.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+    Assert-True ($m1.status -eq "STAGING_BUILD_VERIFIED") "Manifest status is STAGING_BUILD_VERIFIED"
+    Assert-True ($m1.liveCutoverStarted -eq $false) "liveCutoverStarted is false"
+    $pm2Calls1 = Get-Content $f1.Pm2Log -Raw
+    Assert-True ($pm2Calls1 -notmatch "stop") "pm2 stop was NEVER called on -SkipLiveCutover"
+    Assert-True ((Get-Sha256 (Join-Path $f1.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash) "Live .next/BUILD_ID SHA256 unchanged"
+    Assert-True ((Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash) "Live dist/index.js SHA256 unchanged"
+    Assert-True ((Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")) -eq $preDllHash) "Live shared DLL SHA256 unchanged"
+    Assert-True ((@(Get-ChildItem $f1.StagingRoot -ErrorAction SilentlyContinue)).Count -eq 0) "Staging directory cleaned up by finally"
+
+    # =========================================================================
+    # SCENARIO 2: DELIBERATE STAGING FAILURE (LIVE UNTOUCHED)
+    # =========================================================================
+    Write-Host "`n=== SCENARIO 2: DELIBERATE STAGING FAILURE (LIVE UNTOUCHED) ==="
+    $f2 = New-SimFixture -ScenarioName "s2-staging-fail" -ServerPid $simServerProc.Id -ModeFile $modeFile -FailStagingBuild
+    Write-MockShims -Fixture $f2
+    $env:SIM_PM2_LOG = $f2.Pm2Log
+    $env:SIM_PM2_STATE = $f2.Pm2StateFile
+    $env:SIM_NPM_LOG = $f2.NpmLog
+    $env:SIM_MODE_FILE = $modeFile
+    $env:SIM_FAIL_STAGING = "1"
+
+    $preBuildIdHash2 = Get-Sha256 (Join-Path $f2.LiveRepo "apps\web\.next\BUILD_ID")
+    $preDistIndexHash2 = Get-Sha256 (Join-Path $f2.LiveRepo "packages\database\dist\index.js")
+    $preDllHash2 = Get-Sha256 (Join-Path $f2.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $f2.LiveRepo "scripts\deploy\deploy-web-staged.ps1") `
+        -ExpectedBaselineSha $f2.BaselineSha `
+        -TargetSha $f2.TargetSha `
+        -Branch "sim-r4" `
+        -LiveRepo $f2.LiveRepo `
+        -StagingRoot $f2.StagingRoot `
+        -BackupRoot $f2.BackupRoot `
+        -ExpectedHost $env:COMPUTERNAME `
+        -HealthPort $SimPort `
+        -LanHost "127.0.0.1"
+    Assert-True ($LASTEXITCODE -ne 0) "Scenario 2 exited non-zero on staging failure"
+
+    $m2 = Get-Content (Get-ChildItem $f2.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+    Assert-True ($m2.status -eq "STAGING_FAILED_LIVE_UNTOUCHED") "Manifest status is STAGING_FAILED_LIVE_UNTOUCHED"
+    Assert-True ($m2.liveCutoverStarted -eq $false) "liveCutoverStarted is false"
+    $pm2Calls2 = Get-Content $f2.Pm2Log -Raw
+    Assert-True ($pm2Calls2 -notmatch "stop") "pm2 stop was NEVER called on staging failure"
+    Assert-True (((& git -C $f2.LiveRepo rev-parse HEAD).Trim()) -eq $f2.BaselineSha) "Live Git HEAD remains at baseline"
+    Assert-True ((Get-Sha256 (Join-Path $f2.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash2) "Live .next/BUILD_ID SHA256 unchanged"
+    Assert-True ((Get-Sha256 (Join-Path $f2.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash2) "Live dist/index.js SHA256 unchanged"
+    Assert-True ((Get-Sha256 (Join-Path $f2.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")) -eq $preDllHash2) "Live shared DLL SHA256 unchanged"
+    Assert-True ((@(Get-ChildItem $f2.StagingRoot -ErrorAction SilentlyContinue)).Count -eq 0) "Staging directory cleaned up after staging failure"
+
+    # =========================================================================
+    # SCENARIO 3: CUTOVER FAILURE -> ZERO-REBUILD EXACT SHA-256 ROLLBACK
+    # =========================================================================
+    Write-Host "`n=== SCENARIO 3: CUTOVER FAILURE -> ZERO-REBUILD SHA-256 ROLLBACK ==="
+    $f3 = New-SimFixture -ScenarioName "s3-cutover-rollback" -ServerPid $simServerProc.Id -ModeFile $modeFile
+    Write-MockShims -Fixture $f3
+    Set-Content -Path $modeFile -Value "ARM_FAIL_ON_FIRST_START" -Encoding ASCII
+    $env:SIM_PM2_LOG = $f3.Pm2Log
+    $env:SIM_PM2_STATE = $f3.Pm2StateFile
+    $env:SIM_NPM_LOG = $f3.NpmLog
+    $env:SIM_MODE_FILE = $modeFile
+    $env:SIM_FAIL_STAGING = "0"
+
+    $preBuildIdHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")
+    $preChunkHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")
+    $preDistIndexHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")
+    $preDistDtsHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.d.ts")
+    $preDllHash3 = Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $f3.LiveRepo "scripts\deploy\deploy-web-staged.ps1") `
+        -ExpectedBaselineSha $f3.BaselineSha `
+        -TargetSha $f3.TargetSha `
+        -Branch "sim-r4" `
+        -LiveRepo $f3.LiveRepo `
+        -StagingRoot $f3.StagingRoot `
+        -BackupRoot $f3.BackupRoot `
+        -ExpectedHost $env:COMPUTERNAME `
+        -HealthPort $SimPort `
+        -LanHost "127.0.0.1"
+    Assert-True ($LASTEXITCODE -ne 0) "Scenario 3 exited non-zero after cutover failure + rollback"
+
+    $m3 = Get-Content (Get-ChildItem $f3.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+    Assert-True ($m3.status -eq "ROLLBACK_COMPLETE") "Manifest status is ROLLBACK_COMPLETE"
+    Assert-True (((& git -C $f3.LiveRepo rev-parse HEAD).Trim()) -eq $f3.BaselineSha) "Live Git HEAD restored to baseline"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash3) "Rolled-back .next/BUILD_ID SHA256 matches pre-cutover exact hash"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")) -eq $preChunkHash3) "Rolled-back .next chunk SHA256 matches pre-cutover exact hash"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash3) "Rolled-back dist/index.js SHA256 matches pre-cutover exact hash"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.d.ts")) -eq $preDistDtsHash3) "Rolled-back dist/index.d.ts SHA256 matches pre-cutover exact hash"
+    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")) -eq $preDllHash3) "Shared DLL SHA256 untouched across cutover & rollback"
+
+    # Verify ZERO npm run build calls occurred against live repo (zero-rebuild rollback)
+    $npmCalls3 = Get-Content $f3.NpmLog -Raw
+    Assert-True ($npmCalls3 -notmatch [regex]::Escape($f3.LiveRepo)) "ZERO npm/prisma commands executed in live directory (zero-rebuild rollback confirmed)"
+
+    # Verify ONLY ahh-wfm-web-dev was stopped/started (mobile & workers untouched)
+    $pm2Lines3 = Get-Content $f3.Pm2Log
+    $nonWebAction = $pm2Lines3 | Where-Object { ($_ -match "^(stop|start|restart)") -and ($_ -notmatch "ahh-wfm-web-dev") }
+    Assert-True (-not $nonWebAction) "ONLY ahh-wfm-web-dev was stopped/started; mobile & workers untouched"
+
+    Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS PASSED ==="
+    exit 0
+} finally {
+    $env:PATH = $origPath
+    if ($simServerProc -and -not $simServerProc.HasExited) {
+        Stop-Process -Id $simServerProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $KeepSandbox -and (Test-Path $sandbox)) {
+        Remove-Item -Recurse -Force $sandbox -ErrorAction SilentlyContinue
+    }
+}
