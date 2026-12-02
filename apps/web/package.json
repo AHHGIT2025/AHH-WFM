@@ -9,6 +9,7 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@ahh-wfm/database": "*",
     "@ahh-wfm/mock-data": "*",
     "@ahh-wfm/types": "*",
     "@ahh-wfm/ui": "*",

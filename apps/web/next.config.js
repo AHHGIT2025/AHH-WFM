@@ -2,6 +2,24 @@
 const nextConfig = {
   transpilePackages: ["@ahh-wfm/types", "@ahh-wfm/mock-data", "@ahh-wfm/ui"],
   outputFileTracing: false,
+  experimental: {
+    serverComponentsExternalPackages: ["@prisma/client", "@ahh-wfm/database"],
+  },
+  webpack: (config, { isServer }) => {
+    if (isServer) {
+      const existingExternals = Array.isArray(config.externals)
+        ? config.externals
+        : config.externals
+          ? [config.externals]
+          : [];
+      config.externals = [
+        ...existingExternals,
+        "@ahh-wfm/database",
+        "@prisma/client",
+      ];
+    }
+    return config;
+  },
   typescript: {
     ignoreBuildErrors: true,
   },
