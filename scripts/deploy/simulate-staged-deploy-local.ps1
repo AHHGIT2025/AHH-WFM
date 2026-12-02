@@ -75,8 +75,15 @@ const http = require("http");
 const fs = require("fs");
 const port = parseInt(process.argv[2], 10);
 const modeFile = process.argv[3];
+const expectedNonce = process.argv[4] || "";
 
 const server = http.createServer((req, res) => {
+  if (req.url === "/__sim_identity") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ pid: process.pid, port: port, nonce: expectedNonce }));
+    return;
+  }
+
   let mode = "HEALTHY";
   try {
     mode = fs.readFileSync(modeFile, "utf8").trim();
@@ -102,11 +109,40 @@ const server = http.createServer((req, res) => {
   res.end("Not found");
 });
 
+server.on("error", (err) => {
+  console.error("SIM_SERVER_ERROR:" + (err.code || "UNKNOWN") + ":" + err.message);
+  process.exit(1);
+});
+
 server.listen(port, "127.0.0.1", () => {
-  console.log("SIM_SERVER_READY:" + port);
+  console.log("SIM_SERVER_READY:" + port + ":PID=" + process.pid);
 });
 '@
     Set-Content -Path $Path -Value $code -Encoding ASCII
+}
+
+function Invoke-SimFixtureGit {
+    param(
+        [string]$Label,
+        [string[]]$GitArguments
+    )
+
+    $previousPreference = $ErrorActionPreference
+    $exitCode = -1
+    $output = @()
+
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = @(& git.exe @GitArguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+
+    if ($exitCode -ne 0) {
+        $detail = ($output | ForEach-Object { [string]$_ }) -join " | "
+        throw "SIM_GIT_FIXTURE_FAILED: $Label (exit code $exitCode): $detail"
+    }
 }
 
 function New-SimFixture {
@@ -128,10 +164,10 @@ function New-SimFixture {
     New-Item -ItemType Directory -Force -Path $root, $stagingRoot, $backupRoot | Out-Null
 
     # Create bare origin + baseline commit + target commit
-    & git init --bare $originRepo | Out-Null
-    & git clone $originRepo $liveRepo 2>$null | Out-Null
-    & git -C $liveRepo config user.email "sim@ahh.local"
-    & git -C $liveRepo config user.name "AHH Sim"
+    Invoke-SimFixtureGit "init bare origin" @("init", "--bare", $originRepo)
+    Invoke-SimFixtureGit "clone disposable fixture" @("clone", $originRepo, $liveRepo)
+    Invoke-SimFixtureGit "set fixture email" @("-C", $liveRepo, "config", "user.email", "sim@ahh.local")
+    Invoke-SimFixtureGit "set fixture username" @("-C", $liveRepo, "config", "user.name", "AHH Sim")
 
     # Copy real scripts into mock repo so deploy-web-staged.ps1 runs real verifiers
     $dirs = @(
@@ -153,21 +189,21 @@ function New-SimFixture {
     Set-Content -Path (Join-Path $liveRepo "packages\database\prisma\schema.prisma") -Value "datasource db { provider = `"mysql`" }" -Encoding ASCII
     Set-Content -Path (Join-Path $liveRepo "apps\web\marker.txt") -Value "baseline-v1" -Encoding ASCII
 
-    & git -C $liveRepo add .
-    & git -C $liveRepo commit -m "sim: baseline commit" | Out-Null
-    & git -C $liveRepo branch -M sim-r4
-    & git -C $liveRepo push -u origin sim-r4 2>$null | Out-Null
+    Invoke-SimFixtureGit "stage baseline" @("-C", $liveRepo, "add", ".")
+    Invoke-SimFixtureGit "commit baseline" @("-C", $liveRepo, "commit", "-m", "sim: baseline commit")
+    Invoke-SimFixtureGit "set fixture branch" @("-C", $liveRepo, "branch", "-M", "sim-r4")
+    Invoke-SimFixtureGit "push fixture baseline" @("-C", $liveRepo, "push", "-u", "origin", "sim-r4")
     $baselineSha = (& git -C $liveRepo rev-parse HEAD).Trim()
 
     # Create target commit (zero prisma or lockfile diff)
     Set-Content -Path (Join-Path $liveRepo "apps\web\marker.txt") -Value "target-v2" -Encoding ASCII
-    & git -C $liveRepo add apps/web/marker.txt
-    & git -C $liveRepo commit -m "sim: target R4 UI commit" | Out-Null
-    & git -C $liveRepo push origin sim-r4 2>$null | Out-Null
+    Invoke-SimFixtureGit "stage target" @("-C", $liveRepo, "add", "apps/web/marker.txt")
+    Invoke-SimFixtureGit "commit target" @("-C", $liveRepo, "commit", "-m", "sim: target R4 UI commit")
+    Invoke-SimFixtureGit "push fixture target" @("-C", $liveRepo, "push", "origin", "sim-r4")
     $targetSha = (& git -C $liveRepo rev-parse HEAD).Trim()
 
     # Reset live repo back to baselineSha
-    & git -C $liveRepo checkout --detach $baselineSha 2>$null | Out-Null
+    Invoke-SimFixtureGit "reset disposable fixture to baseline" @("-C", $liveRepo, "checkout", "--detach", $baselineSha)
 
     # Seed untracked live runtime artifacts (.next, dist/index.js, dist/index.d.ts, generated client + DLL)
     $liveNext = Join-Path $liveRepo "apps\web\.next"
@@ -357,22 +393,105 @@ try {
     Set-Content -Path $modeFile -Value "HEALTHY" -Encoding ASCII
 
     # Verify simulation port is FREE before starting mock HTTP server
-    $existingListeners = @(Get-NetTCPConnection -LocalPort $SimPort -State Listen -ErrorAction SilentlyContinue)
+    $existingListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { [int]$_.LocalPort -eq $SimPort })
     if ($existingListeners.Count -gt 0) {
         $busyPids = ($existingListeners | Select-Object -ExpandProperty OwningProcess -Unique) -join ", "
         throw "BLOCKED: Simulation port $SimPort is already in use by PID(s): $busyPids"
     }
 
-    # Start isolated local HTTP server and confirm listener belongs to spawned mock HTTP process
+    # Start isolated local HTTP server and confirm OS listener ownership + supplementary nonce/PID identity
     $serverScript = Join-Path $sandbox "sim-http-server.js"
     New-MockWebServerScript -Path $serverScript
-    $simServerProc = Start-Process -FilePath "node" -ArgumentList @($serverScript, "$SimPort", $modeFile) -PassThru -WindowStyle Hidden
-    Start-Sleep -Seconds 2
-    $simListeners = @(Get-NetTCPConnection -LocalPort $SimPort -State Listen -ErrorAction Stop)
+    $httpStdout = Join-Path $sandbox "sim-http-stdout.log"
+    $httpStderr = Join-Path $sandbox "sim-http-stderr.log"
+    $simNonce = [guid]::NewGuid().ToString("N")
+    $nodeExe = (Get-Command node.exe -ErrorAction Stop).Source
+    $nodeArgs = @(
+        ('"{0}"' -f $serverScript),
+        [string]$SimPort,
+        ('"{0}"' -f $modeFile),
+        $simNonce
+    )
+
+    $simServerProc = Start-Process -FilePath $nodeExe -ArgumentList $nodeArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $httpStdout -RedirectStandardError $httpStderr
+    $simListeners = @()
+    $startupDeadline = (Get-Date).AddSeconds(15)
+
+    do {
+        $simServerProc.Refresh()
+        if ($simServerProc.HasExited) {
+            throw "BLOCKED: Mock HTTP process exited before readiness. ExitCode=$($simServerProc.ExitCode)"
+        }
+
+        # Primary OS check (mirrors production deploy-web-staged.ps1): Get-NetTCPConnection -State Listen
+        $cimListeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { [int]$_.LocalPort -eq $SimPort })
+        if ($cimListeners.Count -gt 0) {
+            $simListeners = $cimListeners
+            break
+        }
+
+        # Secondary OS check: netstat.exe -ano -p TCP LISTENING entry on 127.0.0.1:$SimPort or 0.0.0.0:$SimPort
+        $netstatOut = @(& "$env:SystemRoot\System32\netstat.exe" -ano -p TCP 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            $simListeners = @(
+                $netstatOut | ForEach-Object {
+                    $m = [regex]::Match([string]$_, '^\s*TCP\s+(?<local>\S+)\s+\S+\s+LISTENING\s+(?<pid>\d+)\s*$')
+                    if ($m.Success -and (($m.Groups['local'].Value -eq ("127.0.0.1:" + $SimPort)) -or ($m.Groups['local'].Value -eq ("0.0.0.0:" + $SimPort)))) {
+                        [pscustomobject]@{
+                            OwningProcess = [int]$m.Groups['pid'].Value
+                            LocalPort     = [int]$SimPort
+                        }
+                    }
+                }
+            )
+            if ($simListeners.Count -gt 0) {
+                break
+            }
+        }
+
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $startupDeadline)
+
+    if ($simListeners.Count -eq 0) {
+        $forensicsLog = Join-Path $tempBase "ahh-wfm-gate2cc-forensics-$ts.log"
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add("TIMESTAMP=$ts")
+        $lines.Add("MOCK_HTTP_NODE_EXE=$nodeExe")
+        $simServerProc.Refresh()
+        $lines.Add("EXPECTED_PID=$($simServerProc.Id)")
+        $lines.Add("MOCK_HTTP_PROCESS_EXITED=$($simServerProc.HasExited)")
+        $lines.Add("=== UNFILTERED Get-NetTCPConnection (LocalPort=$SimPort, ALL STATES) ===")
+        $allCim = @(Get-NetTCPConnection -LocalPort $SimPort -ErrorAction SilentlyContinue)
+        foreach ($c in $allCim) {
+            $lines.Add("  $($c.LocalAddress):$($c.LocalPort) -> $($c.RemoteAddress):$($c.RemotePort) State=$($c.State) PID=$($c.OwningProcess)")
+        }
+        $lines.Add("=== UNFILTERED netstat.exe -ano (matching :$SimPort, ALL PROTOCOLS/STATES) ===")
+        foreach ($n in @(& "$env:SystemRoot\System32\netstat.exe" -ano 2>$null | Select-String ":$SimPort\b")) {
+            $lines.Add("  $($n.Line)")
+        }
+        if (Test-Path -LiteralPath $httpStdout) {
+            $lines.Add("=== MOCK HTTP STDOUT ===")
+            foreach ($s in @(Get-Content -LiteralPath $httpStdout -Tail 30)) { $lines.Add($s) }
+        }
+        if (Test-Path -LiteralPath $httpStderr) {
+            $lines.Add("=== MOCK HTTP STDERR ===")
+            foreach ($s in @(Get-Content -LiteralPath $httpStderr -Tail 30)) { $lines.Add($s) }
+        }
+        Set-Content -Path $forensicsLog -Value $lines -Encoding ASCII
+        Write-Host ($lines -join "`n")
+        Write-Host "FORENSICS_LOG: $forensicsLog"
+        throw "BLOCKED: Mock HTTP listener not ready in LISTENING state on port $SimPort after bounded polling. PID=$($simServerProc.Id)"
+    }
+
     $ownedBySim = $simListeners | Where-Object { [int]$_.OwningProcess -eq [int]$simServerProc.Id } | Select-Object -First 1
     if (-not $ownedBySim) {
         throw "BLOCKED: Simulation port $SimPort is not owned by spawned mock HTTP PID $($simServerProc.Id)."
     }
+
+    # Supplementary simulation-only challenge/response identity verification (does not replace OS PID ownership)
+    $idResp = Invoke-WebRequest -Uri "http://127.0.0.1:$SimPort/__sim_identity" -UseBasicParsing -TimeoutSec 5
+    $idJson = $idResp.Content | ConvertFrom-Json
+    Assert-True (([int]$idJson.pid -eq [int]$simServerProc.Id) -and ($idJson.nonce -eq $simNonce)) "Supplementary /__sim_identity nonce & PID match spawned mock HTTP process ($($simServerProc.Id))"
 
     $env:PATH = "$shimDir;$($savedEnv['PATH'])"
 

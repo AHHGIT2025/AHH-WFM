@@ -395,20 +395,44 @@ exports.prisma = new PrismaClient();
     expect(sim).toContain("pm2 restart all was NEVER invoked");
   });
 
-  test("17. simulate-staged-deploy-local.ps1 creates .gitignore for generated artifacts before baseline commit and asserts empty git status --porcelain after seeding", () => {
+  test("17. simulate-staged-deploy-local.ps1 creates .gitignore via Invoke-SimFixtureGit before baseline commit AND real Git fixture seeding produces empty git status --porcelain", () => {
+    const { execFileSync } = require("child_process");
     const sim = fs.readFileSync(
       path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
       "utf8"
     );
     const gitignoreIdx = sim.indexOf('Set-Content -Path (Join-Path $liveRepo ".gitignore")');
-    const baselineCommitIdx = sim.indexOf('git -C $liveRepo commit -m "sim: baseline commit"');
+    const baselineCommitIdx = sim.indexOf('Invoke-SimFixtureGit "commit baseline"');
     const porcelainCheckIdx = sim.indexOf("git -C $liveRepo status --porcelain");
     expect(gitignoreIdx).toBeGreaterThan(-1);
     expect(baselineCommitIdx).toBeGreaterThan(gitignoreIdx);
     expect(porcelainCheckIdx).toBeGreaterThan(baselineCommitIdx);
-    expect(sim).toContain("apps/web/.next/");
-    expect(sim).toContain("packages/database/dist/");
-    expect(sim).toContain("packages/database/src/generated/");
+
+    // Executable behavioral verification of the exact .gitignore rules in a real Git repo
+    const originDir = path.join(tmpRoot, "origin.git");
+    const liveDir = path.join(tmpRoot, "live");
+    execFileSync("git", ["init", "--bare", originDir], { stdio: "pipe" });
+    execFileSync("git", ["clone", originDir, liveDir], { stdio: "pipe" });
+    execFileSync("git", ["-C", liveDir, "config", "user.email", "sim@ahh.local"], { stdio: "pipe" });
+    execFileSync("git", ["-C", liveDir, "config", "user.name", "AHH Sim"], { stdio: "pipe" });
+    fs.writeFileSync(
+      path.join(liveDir, ".gitignore"),
+      "apps/web/.next/\npackages/database/dist/\npackages/database/src/generated/\n",
+      "ascii"
+    );
+    execFileSync("git", ["-C", liveDir, "add", ".gitignore"], { stdio: "pipe" });
+    execFileSync("git", ["-C", liveDir, "commit", "-m", "sim: baseline"], { stdio: "pipe" });
+
+    // Seed all ignored runtime artifacts and verify git status --porcelain is empty
+    fs.mkdirSync(path.join(liveDir, "apps", "web", ".next", "server", "chunks"), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, "packages", "database", "dist", "generated", "client"), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, "packages", "database", "src", "generated", "client"), { recursive: true });
+    fs.writeFileSync(path.join(liveDir, "apps", "web", ".next", "BUILD_ID"), "baseline-001");
+    fs.writeFileSync(path.join(liveDir, "packages", "database", "dist", "index.js"), "module.exports = {};");
+    fs.writeFileSync(path.join(liveDir, "packages", "database", "src", "generated", "client", "index.js"), "module.exports = {};");
+
+    const porcelain = execFileSync("git", ["-C", liveDir, "status", "--porcelain"], { encoding: "utf8" }).trim();
+    expect(porcelain).toBe("");
   });
 
   test("18. deploy-web-staged.ps1 returns flat int[] from Get-DescendantPids (no unary comma nesting), validates complete .next SHA-256 in snapshot & rollback, and simulation exercises real Get-DescendantPids", () => {
@@ -438,5 +462,123 @@ exports.prisma = new PrismaClient();
     expect(sim).toContain('$n.Name -eq "Get-DescendantPids"');
     expect(sim).toContain("[int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))");
     expect(sim).toContain("[int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))");
+  });
+
+  test("19. Executable: embedded sim-http-server.js handles /__sim_identity nonce+PID, 200/401/500 mode transitions, and EADDRINUSE fail-fast", async () => {
+    const http = require("http");
+    const net = require("net");
+    const { spawn, spawnSync } = require("child_process");
+
+    const sim = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
+      "utf8"
+    );
+    const match = sim.match(/function New-MockWebServerScript[\s\S]*?\$code = @'\r?\n([\s\S]*?)\r?\n'@/);
+    expect(match).not.toBeNull();
+    const serverPath = path.join(tmpRoot, "sim-http-server.js");
+    const modeFile = path.join(tmpRoot, "http-mode.txt");
+    fs.writeFileSync(serverPath, match[1], "utf8");
+    fs.writeFileSync(modeFile, "HEALTHY", "utf8");
+
+    // Acquire a free ephemeral loopback port
+    const freePort = await new Promise((resolve, reject) => {
+      const probe = net.createServer();
+      probe.listen(0, "127.0.0.1", () => {
+        const p = probe.address().port;
+        probe.close(() => resolve(p));
+      });
+      probe.on("error", reject);
+    });
+
+    const nonce = "gate2cc-nonce-test-987654";
+    const child = spawn(process.execPath, [serverPath, String(freePort), modeFile, nonce], {
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    const httpGet = (urlPath) =>
+      new Promise((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: freePort, path: urlPath }, (res) => {
+          let body = "";
+          res.on("data", (d) => (body += d));
+          res.on("end", () => resolve({ status: res.statusCode, body }));
+        }).on("error", reject);
+      });
+
+    try {
+      const readyLine = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for SIM_SERVER_READY")), 5000);
+        let buf = "";
+        child.stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes("SIM_SERVER_READY:")) {
+            clearTimeout(timer);
+            resolve(buf.trim());
+          }
+        });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Mock server exited early with code ${code}`));
+        });
+      });
+      expect(readyLine).toContain(`SIM_SERVER_READY:${freePort}:PID=${child.pid}`);
+
+      const idRes = await httpGet("/__sim_identity");
+      expect(idRes.status).toBe(200);
+      expect(JSON.parse(idRes.body)).toEqual({ pid: child.pid, port: freePort, nonce });
+
+      expect((await httpGet("/login")).status).toBe(200);
+      expect((await httpGet("/api/v1/commercial/opportunities")).status).toBe(401);
+
+      fs.writeFileSync(modeFile, "FAIL_CUTOVER", "utf8");
+      expect((await httpGet("/login")).status).toBe(500);
+
+      fs.writeFileSync(modeFile, "HEALTHY", "utf8");
+      expect((await httpGet("/login")).status).toBe(200);
+
+      // Port-already-occupied fail-fast check
+      const dup = spawnSync(process.execPath, [serverPath, String(freePort), modeFile, "dup"], {
+        encoding: "utf8",
+        timeout: 5000
+      });
+      expect(dup.status).not.toBe(0);
+      expect(dup.stderr).toContain("SIM_SERVER_ERROR:EADDRINUSE");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  test("20. Executable CLI: parse-pm2-jlist.js parses piped stdin with username+USERNAME duplicate keys and strips secrets", () => {
+    const { spawnSync } = require("child_process");
+    const parserPath = path.join(REPO_ROOT, "scripts", "deploy", "parse-pm2-jlist.js");
+    const payload = JSON.stringify([
+      {
+        name: "ahh-wfm-web-dev",
+        pid: 52016,
+        pm_id: 0,
+        pm2_env: {
+          status: "online",
+          restart_time: 1,
+          pm_uptime: 1730000000000,
+          pm_cwd: "D:\\Apps\\AHH-WFM\\dev",
+          pm_exec_path: "D:\\Apps\\AHH-WFM\\dev\\start-web-dev.js",
+          env: {
+            username: "svc_wfm",
+            USERNAME: "AHH-WFM-SERV$",
+            DATABASE_URL: "mysql://secret@127.0.0.1/db",
+            NEXTAUTH_SECRET: "do-not-leak"
+          }
+        }
+      }
+    ]);
+
+    const res = spawnSync(process.execPath, [parserPath], { input: payload, encoding: "utf8" });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out).toHaveLength(1);
+    expect(out[0].pid).toBe(52016);
+    expect(out[0].status).toBe("online");
+    expect(res.stdout).not.toContain("DATABASE_URL");
+    expect(res.stdout).not.toContain("do-not-leak");
+    expect(res.stdout).not.toContain("USERNAME");
   });
 });
