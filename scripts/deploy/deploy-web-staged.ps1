@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    AHH WFM — Isolated Staging Build, Atomic Cutover, and Zero-Rebuild Rollback for Web-Only Deployments.
+    AHH WFM - Isolated Staging Build, Atomic Cutover, and Zero-Rebuild Rollback for Web-Only Deployments.
 .DESCRIPTION
     Builds and validates the target commit in an isolated Git worktree BEFORE stopping ahh-wfm-web-dev.
     Never regenerates Prisma or runs Next.js build inside the active SERVER application directory.
@@ -46,6 +46,10 @@ $snapshotDir = Join-Path $BackupRoot "web-snapshot-$shortBaseline-$timestamp"
 $manifestPath = Join-Path $BackupRoot "deploy-manifest-$shortTarget-$timestamp.json"
 $liveNextDir = Join-Path $LiveRepo "apps\web\.next"
 $livePrevNextDir = Join-Path $LiveRepo "apps\web\.next.prev-$timestamp"
+$liveDbDistIndex = Join-Path $LiveRepo "packages\database\dist\index.js"
+$liveDbDistDts = Join-Path $LiveRepo "packages\database\dist\index.d.ts"
+$snapshotDbDistIndex = Join-Path $BackupRoot "db-dist-index-$shortBaseline-$timestamp.js"
+$snapshotDbDistDts = Join-Path $BackupRoot "db-dist-index-$shortBaseline-$timestamp.d.ts"
 
 $manifest = [ordered]@{
     timestamp           = $timestamp
@@ -102,7 +106,7 @@ function Get-Pm2ProcessList {
     if ($LASTEXITCODE -ne 0) {
         throw "parse-pm2-jlist.js failed with exit code $LASTEXITCODE"
     }
-    return ($sanitized -join "`n") | ConvertFrom-Json
+    return @((($sanitized -join "`n") | ConvertFrom-Json))
 }
 
 function Get-DescendantPids {
@@ -114,9 +118,11 @@ function Get-DescendantPids {
     while ($queue.Count -gt 0) {
         $parentId = $queue.Dequeue()
         $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $parentId" -ErrorAction SilentlyContinue
-        foreach ($child in $children) {
-            if ($result.Add([int]$child.ProcessId)) {
-                $queue.Enqueue([int]$child.ProcessId)
+        if ($children) {
+            foreach ($child in @($children)) {
+                if ($child -and $child.ProcessId -and $result.Add([int]$child.ProcessId)) {
+                    $queue.Enqueue([int]$child.ProcessId)
+                }
             }
         }
     }
@@ -172,7 +178,7 @@ function Assert-WebHealthAndOwnership {
         $apiResp = Invoke-WebRequest -Uri "http://127.0.0.1:$HealthPort/api/v1/commercial/opportunities" -UseBasicParsing -TimeoutSec 15
         $apiStatus = [int]$apiResp.StatusCode
     } catch {
-        if ($_.Exception.Response) {
+        if ($_.Exception -and ($_.Exception.PSObject.Properties.Match("Response").Count -gt 0) -and $_.Exception.Response) {
             $apiStatus = [int]$_.Exception.Response.StatusCode
         }
     }
@@ -203,7 +209,7 @@ function Invoke-ZeroRebuildRollback {
         Start-Sleep -Seconds 5
         Assert-WebHealthAndOwnership -BaselineOtherProcesses $BaselineOtherProcesses
         Save-Manifest -Status "ROLLBACK_COMPLETE"
-        Write-Host "=== ROLLBACK_COMPLETE — Baseline $ExpectedBaselineSha restored without rebuild ==="
+        Write-Host "=== ROLLBACK_COMPLETE - Baseline $ExpectedBaselineSha restored without rebuild ==="
     } catch {
         Save-Manifest -Status "ROLLBACK_FAILED" -ErrorMessage $_.Exception.Message
         throw "CRITICAL: Rollback failed: $($_.Exception.Message)"
@@ -248,9 +254,11 @@ try {
 
     # Record baseline restart counts of all OTHER PM2 processes (must remain untouched)
     $initialPm2 = Get-Pm2ProcessList
-    foreach ($p in $initialPm2) {
-        if ($p.name -ne $Pm2ProcessName) {
-            $baselineOtherProcesses[$p.name] = $p.restart_time
+    if ($initialPm2) {
+        foreach ($p in @($initialPm2)) {
+            if ($p -and $p.name -ne $Pm2ProcessName) {
+                $baselineOtherProcesses[$p.name] = $p.restart_time
+            }
         }
     }
 
@@ -265,10 +273,6 @@ try {
     if (-not (Test-Path (Join-Path $liveNextDir "BUILD_ID"))) {
         throw "BLOCKED: Live .next/BUILD_ID missing in $liveNextDir; cannot capture verified rollback snapshot."
     }
-    $liveDbDistIndex = Join-Path $LiveRepo "packages\database\dist\index.js"
-    $liveDbDistDts = Join-Path $LiveRepo "packages\database\dist\index.d.ts"
-    $snapshotDbDistIndex = Join-Path $BackupRoot "db-dist-index-$shortBaseline-$timestamp.js"
-    $snapshotDbDistDts = Join-Path $BackupRoot "db-dist-index-$shortBaseline-$timestamp.d.ts"
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
     Copy-Item -Recurse -Force -Path $liveNextDir -Destination $snapshotDir
     if (Test-Path $liveDbDistIndex) {
@@ -312,48 +316,47 @@ try {
     Save-Manifest -Status "STAGING_BUILD_VERIFIED"
 
     if ($SkipLiveCutover) {
-        Write-Host "=== SkipLiveCutover enabled — staging build verified; live service was NOT touched ==="
-        exit 0
+        Write-Host "=== SkipLiveCutover enabled - staging build verified; live service was NOT touched ==="
+    } else {
+        # =====================================================================
+        # PHASE 3: ATOMIC LIVE CUTOVER (ONLY REACHABLE AFTER ALL STAGING GATES PASS)
+        # =====================================================================
+        $manifest.liveCutoverStarted = $true
+        Save-Manifest -Status "CUTOVER_IN_PROGRESS"
+
+        Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("stop", $Pm2ProcessName) -Label "pm2 stop $Pm2ProcessName"
+        Invoke-CheckedCommand -FilePath "git" -ArgumentList @("-C", $LiveRepo, "checkout", "--detach", $TargetSha) -Label "git checkout target"
+
+        # Copy portable compiled database entrypoint (contains __dirname-anchored engine resolution, zero staging paths)
+        if (Test-Path $stagedDbDistIndex) {
+            Copy-Item -Force -Path $stagedDbDistIndex -Destination $liveDbDistIndex
+        }
+        if (Test-Path $stagedDbDistDts) {
+            Copy-Item -Force -Path $stagedDbDistDts -Destination $liveDbDistDts
+        }
+
+        # Verify live compiled database runtime resolves its co-located engine DLL cleanly (zero DB writes)
+        Invoke-CheckedCommand -FilePath "node" -ArgumentList @("scripts/verify-prisma-engine.js", "--root=$LiveRepo", "--allow-staging-dirname", "--check-runtime") -WorkingDirectory $LiveRepo -Label "live runtime Prisma engine check"
+
+        # Atomic swap of apps/web/.next
+        Move-Item -Path $liveNextDir -Destination $livePrevNextDir
+        Copy-Item -Recurse -Force -Path $stagedNextDir -Destination $liveNextDir
+
+        Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("start", $Pm2ProcessName) -Label "pm2 start $Pm2ProcessName"
+        Start-Sleep -Seconds 5
+
+        # =====================================================================
+        # PHASE 4: POST-CUTOVER VERIFICATION (PROCESS OWNERSHIP + HTTP 200 + 401)
+        # =====================================================================
+        Assert-WebHealthAndOwnership -BaselineOtherProcesses $baselineOtherProcesses
+
+        # Cleanup previous .next after verified cutover
+        if (Test-Path $livePrevNextDir) {
+            Remove-Item -Recurse -Force $livePrevNextDir
+        }
+        Save-Manifest -Status "DEPLOY_VERIFIED"
+        Write-Host "=== DEPLOY_VERIFIED - $TargetSha live on $Pm2ProcessName (port $HealthPort) ==="
     }
-
-    # =========================================================================
-    # PHASE 3: ATOMIC LIVE CUTOVER (ONLY REACHABLE AFTER ALL STAGING GATES PASS)
-    # =========================================================================
-    $manifest.liveCutoverStarted = $true
-    Save-Manifest -Status "CUTOVER_IN_PROGRESS"
-
-    Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("stop", $Pm2ProcessName) -Label "pm2 stop $Pm2ProcessName"
-    Invoke-CheckedCommand -FilePath "git" -ArgumentList @("-C", $LiveRepo, "checkout", "--detach", $TargetSha) -Label "git checkout target"
-
-    # Copy portable compiled database entrypoint (contains __dirname-anchored engine resolution, zero staging paths)
-    if (Test-Path $stagedDbDistIndex) {
-        Copy-Item -Force -Path $stagedDbDistIndex -Destination $liveDbDistIndex
-    }
-    if (Test-Path $stagedDbDistDts) {
-        Copy-Item -Force -Path $stagedDbDistDts -Destination $liveDbDistDts
-    }
-
-    # Verify live compiled database runtime resolves its co-located engine DLL cleanly (zero DB writes)
-    Invoke-CheckedCommand -FilePath "node" -ArgumentList @("scripts/verify-prisma-engine.js", "--root=$LiveRepo", "--allow-staging-dirname", "--check-runtime") -WorkingDirectory $LiveRepo -Label "live runtime Prisma engine check"
-
-    # Atomic swap of apps/web/.next
-    Move-Item -Path $liveNextDir -Destination $livePrevNextDir
-    Copy-Item -Recurse -Force -Path $stagedNextDir -Destination $liveNextDir
-
-    Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("start", $Pm2ProcessName) -Label "pm2 start $Pm2ProcessName"
-    Start-Sleep -Seconds 5
-
-    # =========================================================================
-    # PHASE 4: POST-CUTOVER VERIFICATION (PROCESS OWNERSHIP + HTTP 200 + 401)
-    # =========================================================================
-    Assert-WebHealthAndOwnership -BaselineOtherProcesses $baselineOtherProcesses
-
-    # Cleanup previous .next after verified cutover
-    if (Test-Path $livePrevNextDir) {
-        Remove-Item -Recurse -Force $livePrevNextDir
-    }
-    Save-Manifest -Status "DEPLOY_VERIFIED"
-    Write-Host "=== DEPLOY_VERIFIED — $TargetSha live on $Pm2ProcessName (port $HealthPort) ==="
 } catch {
     $errMsg = $_.Exception.Message
     Write-Error "Deployment error: $errMsg"
@@ -367,12 +370,19 @@ try {
         Invoke-ZeroRebuildRollback -BaselineOtherProcesses $baselineOtherProcesses
     } else {
         Save-Manifest -Status "STAGING_FAILED_LIVE_UNTOUCHED" -ErrorMessage $errMsg
-        Write-Host "=== STAGING FAILED — Live service $Pm2ProcessName was NEVER stopped or modified ==="
+        Write-Host "=== STAGING FAILED - Live service $Pm2ProcessName was NEVER stopped or modified ==="
     }
     exit 1
 } finally {
     if (Test-Path $stagingDir) {
-        & git -C $LiveRepo worktree remove --force $stagingDir 2>$null
+        try {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & git -C $LiveRepo worktree remove --force $stagingDir 2>$null | Out-Null
+            $ErrorActionPreference = $prevEap
+        } catch {
+            # Ignore worktree cleanup error and fall back to directory removal
+        }
         if (Test-Path $stagingDir) {
             Remove-Item -Recurse -Force $stagingDir -ErrorAction SilentlyContinue
         }

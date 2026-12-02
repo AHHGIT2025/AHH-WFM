@@ -306,4 +306,44 @@ exports.prisma = new PrismaClient();
       link: true
     });
   });
+
+  test("13. deploy-web-staged.ps1 is pure 7-bit ASCII (Windows PowerShell 5.1 safe), has balanced braces, and isolates SkipLiveCutover via if/else inside try/catch/finally", () => {
+    const ps1Path = path.join(REPO_ROOT, "scripts", "deploy", "deploy-web-staged.ps1");
+    const rawBuf = fs.readFileSync(ps1Path);
+    const nonAsciiByteIndex = rawBuf.findIndex((b) => b >= 0x80);
+    expect(nonAsciiByteIndex).toBe(-1);
+
+    const text = rawBuf.toString("ascii");
+    let depth = 0;
+    let inDouble = false;
+    let inSingle = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const prev = i > 0 ? text[i - 1] : "";
+      if (ch === "#" && !inDouble && !inSingle) {
+        while (i < text.length && text[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === '"' && !inSingle && prev !== "`") {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+        continue;
+      }
+      if (!inDouble && !inSingle) {
+        if (ch === "{") depth++;
+        if (ch === "}") depth--;
+        expect(depth).toBeGreaterThanOrEqual(0);
+      }
+    }
+    expect(inDouble).toBe(false);
+    expect(inSingle).toBe(false);
+    expect(depth).toBe(0);
+
+    // SkipLiveCutover must branch via if/else (never exit inside try skipping cutover cleanly) and keep try/catch/finally intact
+    expect(text).toMatch(/if\s*\(\$SkipLiveCutover\)\s*\{[\s\S]*?\}\s*else\s*\{/);
+    expect(text).toMatch(/\}\s*catch\s*\{[\s\S]*?\}\s*finally\s*\{/);
+  });
 });
