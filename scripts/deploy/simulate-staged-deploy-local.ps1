@@ -223,7 +223,7 @@ function New-SimFixture {
         Set-Content -Path (Join-Path $g "package.json") -Value '{"name":".prisma/client"}' -Encoding ASCII
         Set-Content -Path (Join-Path $g "schema.prisma") -Value 'datasource db { provider = "mysql" }' -Encoding ASCII
         Set-Content -Path (Join-Path $g "runtime\library.js") -Value "module.exports = {};" -Encoding ASCII
-        Set-Content -Path (Join-Path $g "query_engine-windows.dll.node") -Value "SIM-WIN-ENGINE-DLL-V522-IDENTICAL" -Encoding ASCII
+        [System.IO.File]::WriteAllBytes((Join-Path $g "query_engine-windows.dll.node"), [System.Text.Encoding]::ASCII.GetBytes("SIM-WIN-ENGINE-DLL-V522-IDENTICAL"))
     }
 
     $distIndexCode = @'
@@ -345,7 +345,7 @@ if (args[0] === "prisma" && args[1] === "generate") {
   fs.writeFileSync(path.join(srcGen, "schema.prisma"), 'datasource db { provider = "mysql" }');
   fs.writeFileSync(path.join(srcGen, "runtime", "library.js"), "module.exports = {};");
   const dllVal = process.env.SIM_FAIL_STAGING === "1" ? "MISMATCHED-DLL" : "SIM-WIN-ENGINE-DLL-V522-IDENTICAL";
-  fs.writeFileSync(path.join(srcGen, "query_engine-windows.dll.node"), dllVal);
+  fs.writeFileSync(path.join(srcGen, "query_engine-windows.dll.node"), Buffer.from(dllVal, "ascii"));
   process.exit(0);
 }
 if (args[0] === "run" && args[1] === "build:database") {
@@ -519,7 +519,11 @@ try {
 
     $preBuildIdHash = Get-Sha256 (Join-Path $f1.LiveRepo "apps\web\.next\BUILD_ID")
     $preDistIndexHash = Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\index.js")
-    $preDllHash = Get-Sha256 (Join-Path $f1.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")
+    $liveDllPath1 = Join-Path $f1.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node"
+    $liveDllBytes1 = [System.IO.File]::ReadAllBytes($liveDllPath1)
+    Assert-True ((-not ($liveDllBytes1 -contains 13)) -and (-not ($liveDllBytes1 -contains 10))) "Mock live DLL contains zero CR/LF bytes (binary-safe fixture)"
+    $preDllHash = Get-Sha256 $liveDllPath1
+    Assert-True ($preDllHash -eq "3A2EC81EF2F9C2FA2F42B9FBBDB7DDBC2974EA31D78FD4BCFAF3677A4349F2EC") "Mock live DLL SHA256 matches deterministic staged DLL hash ($preDllHash)"
 
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $f1.LiveRepo "scripts\deploy\deploy-web-staged.ps1") `
         -ExpectedBaselineSha $f1.BaselineSha `
