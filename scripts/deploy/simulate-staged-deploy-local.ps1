@@ -68,6 +68,186 @@ function Assert-True {
     Write-Host "  [PASS] $Message"
 }
 
+function Write-Scenario3Forensics {
+    param(
+        [string]$TempBase,
+        [string]$Timestamp,
+        [int]$SimPort,
+        $SimServerProc,
+        [string]$HttpStdout,
+        [string]$HttpStderr,
+        [string]$ModeFile,
+        [hashtable]$Fixture,
+        [string]$ParsePm2Script,
+        [string]$NodeExe,
+        [System.Collections.IDictionary]$PreHashes,
+        [string]$FailureMessage
+    )
+    try {
+        $forensicsId = [guid]::NewGuid().ToString("N").Substring(0, 8)
+        $forensicsPath = Join-Path $TempBase ("ahh-wfm-gate2cc-s3-forensics-{0}-{1}.log" -f $Timestamp, $forensicsId)
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add("=== GATE 2C-C SCENARIO 3 FAILURE FORENSICS ===")
+        $lines.Add("CAPTURED_UTC=$([DateTime]::UtcNow.ToString('o'))")
+        $lines.Add("TIMESTAMP=$Timestamp")
+        $lines.Add("SIM_PORT=$SimPort")
+        $lines.Add("FAILURE_MESSAGE=$FailureMessage")
+
+        # 1. Mock Node.js process PID, exit state, and stdout/stderr logs
+        $lines.Add("=== 1. MOCK NODE PROCESS STATE ===")
+        try {
+            if ($null -ne $SimServerProc) {
+                $SimServerProc.Refresh()
+                $hasExited = [bool]$SimServerProc.HasExited
+                $exitCodeStr = if ($hasExited) { [string]$SimServerProc.ExitCode } else { "STILL_RUNNING" }
+                $lines.Add("MOCK_NODE_PID=$($SimServerProc.Id)")
+                $lines.Add("MOCK_NODE_HAS_EXITED=$hasExited")
+                $lines.Add("MOCK_NODE_EXIT_CODE=$exitCodeStr")
+            } else {
+                $lines.Add("MOCK_NODE_PID=NULL")
+            }
+            if ($HttpStdout -and (Test-Path -LiteralPath $HttpStdout)) {
+                $lines.Add("--- sim-http-stdout.log (tail 40) ---")
+                foreach ($s in @(Get-Content -LiteralPath $HttpStdout -Tail 40 -ErrorAction SilentlyContinue)) { $lines.Add("  $s") }
+            }
+            if ($HttpStderr -and (Test-Path -LiteralPath $HttpStderr)) {
+                $lines.Add("--- sim-http-stderr.log (tail 40) ---")
+                foreach ($s in @(Get-Content -LiteralPath $HttpStderr -Tail 40 -ErrorAction SilentlyContinue)) { $lines.Add("  $s") }
+            }
+        } catch {
+            $lines.Add("  [FORENSICS_ERROR] $($_.Exception.Message)")
+        }
+
+        # 2. Process ancestry (PID, ParentProcessId, Name only; excludes CommandLine)
+        $lines.Add("=== 2. PROCESS ANCESTRY & CHILDREN (NO COMMANDLINE) ===")
+        try {
+            if ($null -ne $SimServerProc) {
+                $curPid = [int]$SimServerProc.Id
+                $hops = 0
+                while ($curPid -gt 0 -and $hops -lt 8) {
+                    $procObj = Get-CimInstance Win32_Process -Filter "ProcessId = $curPid" -ErrorAction SilentlyContinue
+                    if (-not $procObj) {
+                        $lines.Add("  ANCESTOR[$hops]: PID=$curPid (not present in Win32_Process)")
+                        break
+                    }
+                    $lines.Add("  ANCESTOR[$hops]: PID=$($procObj.ProcessId) PPID=$($procObj.ParentProcessId) NAME=$($procObj.Name)")
+                    if ([int]$procObj.ParentProcessId -eq $curPid) { break }
+                    $curPid = [int]$procObj.ParentProcessId
+                    $hops++
+                }
+                $childProcs = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $([int]$SimServerProc.Id)" -ErrorAction SilentlyContinue)
+                $lines.Add("  DIRECT_CHILDREN_COUNT=$($childProcs.Count)")
+                foreach ($cp in $childProcs) {
+                    $lines.Add("  CHILD: PID=$($cp.ProcessId) PPID=$($cp.ParentProcessId) NAME=$($cp.Name)")
+                }
+            }
+        } catch {
+            $lines.Add("  [FORENSICS_ERROR] $($_.Exception.Message)")
+        }
+
+        # 3. HTTP mode file, mock PM2 call log, and sanitized PM2 state
+        $lines.Add("=== 3. HTTP MODE & MOCK PM2 LOG/STATE (SANITIZED) ===")
+        try {
+            if ($ModeFile -and (Test-Path -LiteralPath $ModeFile)) {
+                $modeRaw = Get-Content -LiteralPath $ModeFile -Raw -ErrorAction SilentlyContinue
+                $lines.Add("HTTP_MODE_VALUE=$($modeRaw.Trim()) (LEN=$($modeRaw.Length))")
+            } else {
+                $lines.Add("HTTP_MODE_VALUE=MISSING")
+            }
+            if ($Fixture -and $Fixture.Pm2Log -and (Test-Path -LiteralPath $Fixture.Pm2Log)) {
+                $lines.Add("--- pm2-calls.log ---")
+                foreach ($pl in @(Get-Content -LiteralPath $Fixture.Pm2Log -ErrorAction SilentlyContinue)) { $lines.Add("  $pl") }
+            }
+            if ($Fixture -and $Fixture.Pm2StateFile -and (Test-Path -LiteralPath $Fixture.Pm2StateFile)) {
+                $lines.Add("--- pm2-state.json (sanitized via parse-pm2-jlist.js) ---")
+                $rawState = Get-Content -LiteralPath $Fixture.Pm2StateFile -Raw -ErrorAction SilentlyContinue
+                $sanitizedState = ($rawState | & $NodeExe $ParsePm2Script 2>&1)
+                foreach ($sl in @($sanitizedState)) { $lines.Add("  $sl") }
+            }
+        } catch {
+            $lines.Add("  [FORENSICS_ERROR] $($_.Exception.Message)")
+        }
+
+        # 4. Unfiltered TCP socket enumeration (Get-NetTCPConnection vs netstat -ano)
+        $lines.Add("=== 4. TCP ENUMERATION (Get-NetTCPConnection vs netstat -ano) ===")
+        try {
+            $allCim = @(Get-NetTCPConnection -LocalPort $SimPort -ErrorAction SilentlyContinue)
+            $cimListenCount = @($allCim | Where-Object { [string]$_.State -eq "Listen" }).Count
+            $lines.Add("--- Get-NetTCPConnection -LocalPort $SimPort (ALL STATES, count=$($allCim.Count), listen=$cimListenCount) ---")
+            foreach ($c in $allCim) {
+                $lines.Add("  $($c.LocalAddress):$($c.LocalPort) -> $($c.RemoteAddress):$($c.RemotePort) State=$($c.State) OwningProcess=$($c.OwningProcess)")
+            }
+            $netstatMatches = @(& "$env:SystemRoot\System32\netstat.exe" -ano 2>$null | Select-String ":$SimPort\b")
+            $netstatListenCount = @($netstatMatches | Where-Object { $_.Line -match '\bLISTENING\b' }).Count
+            $lines.Add("--- netstat.exe -ano matching :$SimPort (ALL PROTOCOLS/STATES, count=$($netstatMatches.Count), listening=$netstatListenCount) ---")
+            foreach ($n in $netstatMatches) {
+                $lines.Add("  $($n.Line)")
+            }
+            $lines.Add("TCP_ENUMERATION_SUMMARY: CIM_LISTEN_COUNT=$cimListenCount | NETSTAT_LISTEN_COUNT=$netstatListenCount | DISAGREEMENT=$($cimListenCount -ne $netstatListenCount)")
+        } catch {
+            $lines.Add("  [FORENSICS_ERROR] $($_.Exception.Message)")
+        }
+
+        # 5. Independent local HTTP /login probe
+        $lines.Add("=== 5. INDEPENDENT LOCAL HTTP /login PROBE ===")
+        try {
+            $probeResp = Invoke-WebRequest -Uri "http://127.0.0.1:$SimPort/login" -UseBasicParsing -TimeoutSec 5
+            $lines.Add("LOCAL_LOGIN_HTTP_STATUS=$([int]$probeResp.StatusCode)")
+            $lines.Add("LOCAL_LOGIN_CONTENT_LENGTH=$($probeResp.RawContentLength)")
+        } catch {
+            $errStatus = "NONE"
+            if ($_.Exception -and ($_.Exception.PSObject.Properties.Match("Response").Count -gt 0) -and $_.Exception.Response) {
+                try { $errStatus = [string]([int]$_.Exception.Response.StatusCode) } catch {}
+            }
+            $lines.Add("LOCAL_LOGIN_HTTP_STATUS=$errStatus")
+            $lines.Add("LOCAL_LOGIN_ERROR=$($_.Exception.Message)")
+        }
+
+        # 6. Rollback manifest, restored Git HEAD, and artifact SHA-256 hashes
+        $lines.Add("=== 6. ROLLBACK MANIFEST, GIT HEAD & RESTORED ARTIFACT HASHES ===")
+        try {
+            if ($Fixture -and $Fixture.LiveRepo -and (Test-Path -LiteralPath $Fixture.LiveRepo)) {
+                $restoredHead = ((& git -C $Fixture.LiveRepo rev-parse HEAD 2>&1) -join "").Trim()
+                $lines.Add("RESTORED_GIT_HEAD=$restoredHead")
+                $lines.Add("EXPECTED_BASELINE_SHA=$($Fixture.BaselineSha)")
+            }
+            if ($Fixture -and $Fixture.BackupRoot -and (Test-Path -LiteralPath $Fixture.BackupRoot)) {
+                $mf = Get-ChildItem -Path $Fixture.BackupRoot -Filter "deploy-manifest-*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($mf) {
+                    $lines.Add("--- deploy-manifest: $($mf.Name) ---")
+                    foreach ($ml in @(Get-Content -LiteralPath $mf.FullName -ErrorAction SilentlyContinue)) { $lines.Add("  $ml") }
+                }
+                $hf = Get-ChildItem -Path $Fixture.BackupRoot -Filter "pre-cutover-hashes-*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hf) {
+                    $lines.Add("--- pre-cutover-hashes: $($hf.Name) ---")
+                    foreach ($hl in @(Get-Content -LiteralPath $hf.FullName -ErrorAction SilentlyContinue)) { $lines.Add("  $hl") }
+                }
+            }
+            if ($PreHashes -and $Fixture -and $Fixture.LiveRepo) {
+                $lines.Add("--- Restored Artifact SHA-256 Comparison ---")
+                foreach ($rel in $PreHashes.Keys) {
+                    $fullPath = Join-Path $Fixture.LiveRepo $rel
+                    if (Test-Path -LiteralPath $fullPath) {
+                        $actualHash = (Get-FileHash -Path $fullPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                        $matchFlag = ($actualHash -eq $PreHashes[$rel])
+                        $lines.Add("  $rel | EXPECTED=$($PreHashes[$rel]) | ACTUAL=$actualHash | MATCH=$matchFlag")
+                    } else {
+                        $lines.Add("  $rel | EXPECTED=$($PreHashes[$rel]) | ACTUAL=MISSING | MATCH=False")
+                    }
+                }
+            }
+        } catch {
+            $lines.Add("  [FORENSICS_ERROR] $($_.Exception.Message)")
+        }
+
+        Set-Content -Path $forensicsPath -Value $lines -Encoding ASCII
+        Write-Host ($lines -join "`n")
+        Write-Host "S3_FORENSICS_LOG: $forensicsPath"
+    } catch {
+        [Console]::Error.WriteLine("S3_FORENSICS_CAPTURE_ERROR: $($_.Exception.Message)")
+    }
+}
+
 function New-MockWebServerScript {
     param([string]$Path)
     $code = @'
@@ -110,12 +290,24 @@ const server = http.createServer((req, res) => {
 });
 
 server.on("error", (err) => {
-  console.error("SIM_SERVER_ERROR:" + (err.code || "UNKNOWN") + ":" + err.message);
+  console.error("SIM_SERVER_ERROR:" + (err.code || "UNKNOWN") + ":" + err.message + ":TS=" + new Date().toISOString());
   process.exit(1);
 });
 
+process.on("uncaughtExceptionMonitor", (err, origin) => {
+  console.error("SIM_SERVER_UNCAUGHT:" + new Date().toISOString() + ":PID=" + process.pid + ":" + origin + ":" + (err && err.stack ? err.stack : String(err)));
+});
+
+process.on("exit", (code) => {
+  console.log("SIM_SERVER_EXIT:" + new Date().toISOString() + ":PID=" + process.pid + ":CODE=" + code);
+});
+
+server.on("close", () => {
+  console.log("SIM_SERVER_CLOSE:" + new Date().toISOString() + ":PID=" + process.pid);
+});
+
 server.listen(port, "127.0.0.1", () => {
-  console.log("SIM_SERVER_READY:" + port + ":PID=" + process.pid);
+  console.log("SIM_SERVER_READY:" + port + ":PID=" + process.pid + ":TS=" + new Date().toISOString());
 });
 '@
     Set-Content -Path $Path -Value $code -Encoding ASCII
@@ -618,33 +810,58 @@ try {
         -ExpectedHost $env:COMPUTERNAME `
         -HealthPort $SimPort `
         -LanHost "127.0.0.1"
-    Assert-True ($LASTEXITCODE -ne 0) "Scenario 3 exited non-zero after cutover failure + rollback"
+    try {
+        Assert-True ($LASTEXITCODE -ne 0) "Scenario 3 exited non-zero after cutover failure + rollback"
 
-    $m3 = Get-Content (Get-ChildItem $f3.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
-    Assert-True ($m3.status -eq "ROLLBACK_COMPLETE") "Manifest status is ROLLBACK_COMPLETE"
-    Assert-True ([bool]$m3.originalError) "Manifest preserved originalError context"
-    $hashManifestFile3 = Get-ChildItem $f3.BackupRoot -Filter "pre-cutover-hashes-*.json" | Select-Object -First 1
-    Assert-True ($null -ne $hashManifestFile3) "Saved pre-cutover-hashes manifest exists in backup root"
-    $hashManifest3 = Get-Content $hashManifestFile3.FullName -Raw | ConvertFrom-Json
-    $restoredNextFiles3 = @(Get-ChildItem -Path (Join-Path $f3.LiveRepo "apps\web\.next") -Recurse -File)
-    Assert-True ($restoredNextFiles3.Count -eq [int]$hashManifest3.nextFileCount) "Restored .next file count ($($restoredNextFiles3.Count)) matches pre-cutover manifest ($($hashManifest3.nextFileCount))"
-    Assert-True (((& git -C $f3.LiveRepo rev-parse HEAD).Trim()) -eq $f3.BaselineSha) "Live Git HEAD restored to baseline"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\marker.txt")) -eq $preMarkerHash3) "Rolled-back apps/web/marker.txt SHA256 matches pre-cutover exact hash"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash3) "Rolled-back .next/BUILD_ID SHA256 matches pre-cutover exact hash"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")) -eq $preChunkHash3) "Rolled-back .next chunk SHA256 matches pre-cutover exact hash"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash3) "Rolled-back dist/index.js SHA256 matches pre-cutover exact hash"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.d.ts")) -eq $preDistDtsHash3) "Rolled-back dist/index.d.ts SHA256 matches pre-cutover exact hash"
-    Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")) -eq $preDllHash3) "Shared DLL SHA256 untouched across cutover & rollback"
+        $m3 = Get-Content (Get-ChildItem $f3.BackupRoot -Filter "deploy-manifest-*.json" | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
+        Assert-True ($m3.status -eq "ROLLBACK_COMPLETE") "Manifest status is ROLLBACK_COMPLETE"
+        Assert-True ([bool]$m3.originalError) "Manifest preserved originalError context"
+        $hashManifestFile3 = Get-ChildItem $f3.BackupRoot -Filter "pre-cutover-hashes-*.json" | Select-Object -First 1
+        Assert-True ($null -ne $hashManifestFile3) "Saved pre-cutover-hashes manifest exists in backup root"
+        $hashManifest3 = Get-Content $hashManifestFile3.FullName -Raw | ConvertFrom-Json
+        $restoredNextFiles3 = @(Get-ChildItem -Path (Join-Path $f3.LiveRepo "apps\web\.next") -Recurse -File)
+        Assert-True ($restoredNextFiles3.Count -eq [int]$hashManifest3.nextFileCount) "Restored .next file count ($($restoredNextFiles3.Count)) matches pre-cutover manifest ($($hashManifest3.nextFileCount))"
+        Assert-True (((& git -C $f3.LiveRepo rev-parse HEAD).Trim()) -eq $f3.BaselineSha) "Live Git HEAD restored to baseline"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\marker.txt")) -eq $preMarkerHash3) "Rolled-back apps/web/marker.txt SHA256 matches pre-cutover exact hash"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\BUILD_ID")) -eq $preBuildIdHash3) "Rolled-back .next/BUILD_ID SHA256 matches pre-cutover exact hash"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "apps\web\.next\server\chunks\app.js")) -eq $preChunkHash3) "Rolled-back .next chunk SHA256 matches pre-cutover exact hash"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.js")) -eq $preDistIndexHash3) "Rolled-back dist/index.js SHA256 matches pre-cutover exact hash"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\index.d.ts")) -eq $preDistDtsHash3) "Rolled-back dist/index.d.ts SHA256 matches pre-cutover exact hash"
+        Assert-True ((Get-Sha256 (Join-Path $f3.LiveRepo "packages\database\dist\generated\client\query_engine-windows.dll.node")) -eq $preDllHash3) "Shared DLL SHA256 untouched across cutover & rollback"
 
-    # Verify ZERO npm run build calls occurred against live repo (zero-rebuild rollback)
-    $npmCalls3 = Get-Content $f3.NpmLog -Raw
-    Assert-True ($npmCalls3 -notmatch [regex]::Escape($f3.LiveRepo)) "ZERO npm/prisma commands executed in live directory (zero-rebuild rollback confirmed)"
+        # Verify ZERO npm run build calls occurred against live repo (zero-rebuild rollback)
+        $npmCalls3 = Get-Content $f3.NpmLog -Raw
+        Assert-True ($npmCalls3 -notmatch [regex]::Escape($f3.LiveRepo)) "ZERO npm/prisma commands executed in live directory (zero-rebuild rollback confirmed)"
 
-    # Verify ONLY ahh-wfm-web-dev was stopped/started (mobile & workers untouched, no pm2 restart all)
-    $pm2Lines3 = Get-Content $f3.Pm2Log
-    $nonWebAction = $pm2Lines3 | Where-Object { ($_ -match "^(stop|start|restart)") -and ($_ -notmatch "ahh-wfm-web-dev") }
-    Assert-True (-not $nonWebAction) "ONLY ahh-wfm-web-dev was stopped/started; mobile & workers untouched"
-    Assert-True (($pm2Lines3 -join "`n") -notmatch "restart all") "pm2 restart all was NEVER invoked"
+        # Verify ONLY ahh-wfm-web-dev was stopped/started (mobile & workers untouched, no pm2 restart all)
+        $pm2Lines3 = Get-Content $f3.Pm2Log
+        $nonWebAction = $pm2Lines3 | Where-Object { ($_ -match "^(stop|start|restart)") -and ($_ -notmatch "ahh-wfm-web-dev") }
+        Assert-True (-not $nonWebAction) "ONLY ahh-wfm-web-dev was stopped/started; mobile & workers untouched"
+        Assert-True (($pm2Lines3 -join "`n") -notmatch "restart all") "pm2 restart all was NEVER invoked"
+    } catch {
+        $s3Err = $_
+        Write-Scenario3Forensics `
+            -TempBase $tempBase `
+            -Timestamp $ts `
+            -SimPort $SimPort `
+            -SimServerProc $simServerProc `
+            -HttpStdout $httpStdout `
+            -HttpStderr $httpStderr `
+            -ModeFile $modeFile `
+            -Fixture $f3 `
+            -ParsePm2Script $parsePm2Script `
+            -NodeExe $nodeExe `
+            -PreHashes ([ordered]@{
+                "apps\web\marker.txt"                                                  = $preMarkerHash3
+                "apps\web\.next\BUILD_ID"                                              = $preBuildIdHash3
+                "apps\web\.next\server\chunks\app.js"                                  = $preChunkHash3
+                "packages\database\dist\index.js"                                      = $preDistIndexHash3
+                "packages\database\dist\index.d.ts"                                    = $preDistDtsHash3
+                "packages\database\dist\generated\client\query_engine-windows.dll.node" = $preDllHash3
+            }) `
+            -FailureMessage $s3Err.Exception.Message
+        throw $s3Err
+    }
 
     # =========================================================================
     # SCENARIO 4 (EXECUTABLE): REAL Get-DescendantPids SINGLE-PID & PARENT-CHILD CHECK
