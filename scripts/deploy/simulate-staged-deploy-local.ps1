@@ -57,7 +57,7 @@ foreach ($v in $trackedEnvVars) {
 
 function Get-Sha256 {
     param([string]$Path)
-    return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToUpperInvariant()
 }
 
 function Assert-True {
@@ -404,8 +404,22 @@ function New-SimFixture {
     $liveDistGen = Join-Path $liveRepo "packages\database\dist\generated\client"
     New-Item -ItemType Directory -Force -Path $liveNextServer, (Join-Path $liveSrcGen "runtime"), (Join-Path $liveDistGen "runtime") | Out-Null
 
-    Set-Content -Path (Join-Path $liveNext "BUILD_ID") -Value "baseline-build-001" -Encoding ASCII
-    Set-Content -Path (Join-Path $liveNextServer "app.js") -Value "module.exports = 'baseline-v1';" -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $liveNext "BUILD_ID") -Value "baseline-build-001" -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $liveNextServer "app.js") -Value "module.exports = 'baseline-v1';" -Encoding ASCII
+    $bracketSpecs = @(
+        @{ Rel = "server\app\api\v1\commercial\opportunities\[id]\workflow\route.js"; Content = "exports.route='baseline-id-v1';" },
+        @{ Rel = "server\app\api\auth\[...nextauth]\route.js"; Content = "exports.route='baseline-nextauth-v1';" },
+        @{ Rel = "server\app\api\v1\settings\[entityType]\[id]\versions\[versionId]\route.js"; Content = "exports.route='baseline-nested-v1';" },
+        @{ Rel = "static\chunks\page [id] chunk.js"; Content = "exports.chunk='baseline-spaced-bracket-v1';" },
+        @{ Rel = "server\app\empty marker\empty.txt"; Content = "" },
+        @{ Rel = "server\app\api\decoy\[a]\route.js"; Content = "exports.target='baseline-literal-bracket-a-v1';" },
+        @{ Rel = "server\app\api\decoy\a\route.js"; Content = "exports.decoy='baseline-wildcard-decoy-a-v1';" }
+    )
+    foreach ($sp in $bracketSpecs) {
+        $fullPath = Join-Path $liveNext $sp.Rel
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fullPath) | Out-Null
+        [System.IO.File]::WriteAllText($fullPath, $sp.Content, [System.Text.Encoding]::ASCII)
+    }
 
     foreach ($g in @($liveSrcGen, $liveDistGen)) {
         Set-Content -Path (Join-Path $g "index.js") -Value "const config = {}; config.dirname = 'D:\\Apps\\AHH-WFM\\dev\\packages\\database\\dist\\generated\\client'; class PrismaClient {} module.exports = { PrismaClient, Prisma: {} };" -Encoding ASCII
@@ -570,6 +584,20 @@ if (args[0] === "run" && args[1] === "build") {
   fs.mkdirSync(nextDir, { recursive: true });
   fs.writeFileSync(path.join(cwd, "apps", "web", ".next", "BUILD_ID"), "target-build-002");
   fs.writeFileSync(path.join(nextDir, "app.js"), "const db = require('@ahh-wfm/database'); module.exports = 'target-v2';");
+  const extraNextFiles = [
+    ["server/app/api/v1/commercial/opportunities/[id]/workflow/route.js", "exports.route='target-id-v2';"],
+    ["server/app/api/auth/[...nextauth]/route.js", "exports.route='target-nextauth-v2';"],
+    ["server/app/api/v1/settings/[entityType]/[id]/versions/[versionId]/route.js", "exports.route='target-nested-v2';"],
+    ["static/chunks/page [id] chunk.js", "exports.chunk='target-spaced-bracket-v2';"],
+    ["server/app/empty marker/empty.txt", ""],
+    ["server/app/api/decoy/[a]/route.js", "exports.target='target-literal-bracket-a-v2';"],
+    ["server/app/api/decoy/a/route.js", "exports.decoy='target-wildcard-decoy-a-v2';"]
+  ];
+  for (const [rel, body] of extraNextFiles) {
+    const fp = path.join(cwd, "apps", "web", ".next", rel);
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    fs.writeFileSync(fp, body, "ascii");
+  }
   process.exit(0);
 }
 process.exit(0);
@@ -977,6 +1005,56 @@ try {
     [int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))
     Assert-True ($parentChildPids.Count -ge 2) "Real Get-DescendantPids returns >=2 PIDs for parent process ($PID)"
     Assert-True (($parentChildPids -contains [int]$PID) -and ($parentChildPids -contains [int]$simServerProc.Id)) "Real Get-DescendantPids flat [int[]] matches both parent ($PID) and child listener ($($simServerProc.Id)) via -contains"
+
+    # =========================================================================
+    # SCENARIO 5 (EXECUTABLE): NATIVE PS 5.1 Get-FileSha256Strict & WILDCARD REGRESSION
+    # =========================================================================
+    Write-Host "`n=== SCENARIO 5: LITERAL-PATH SHA-256 & WILDCARD NEGATIVE MATRIX ==="
+    foreach ($fnName in @("Get-FileSha256Strict", "Get-DirectoryHashManifest", "Assert-DirectoryMatchesManifest")) {
+        $fAst = $deployAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
+        Assert-True ($null -ne $fAst) "Located real $fnName function in deploy-web-staged.ps1"
+        Invoke-Expression $fAst.Extent.Text
+    }
+    $s3NextRoot = Join-Path $f3.LiveRepo "apps\web\.next"
+    $sampleIdPath = Join-Path $s3NextRoot "server\app\api\v1\commercial\opportunities\[id]\workflow\route.js"
+    $sampleNextAuthPath = Join-Path $s3NextRoot "server\app\api\auth\[...nextauth]\route.js"
+    $sampleNestedPath = Join-Path $s3NextRoot "server\app\api\v1\settings\[entityType]\[id]\versions\[versionId]\route.js"
+    $sampleSpacePath = Join-Path $s3NextRoot "static\chunks\page [id] chunk.js"
+    $sampleEmptyPath = Join-Path $s3NextRoot "server\app\empty marker\empty.txt"
+    $sampleBracketA = Join-Path $s3NextRoot "server\app\api\decoy\[a]\route.js"
+    $sampleDecoyA = Join-Path $s3NextRoot "server\app\api\decoy\a\route.js"
+
+    # Reproduce original PS 5.1 Get-FileHash -Path wildcard defect on [id] and [...nextauth]
+    $wildcardNullId = Get-FileHash -Path $sampleIdPath -Algorithm SHA256 -ErrorAction SilentlyContinue
+    Assert-True ($null -eq $wildcardNullId) "Reproduced original Get-FileHash -Path wildcard null return on [id] path"
+    $wildcardNullAuth = Get-FileHash -Path $sampleNextAuthPath -Algorithm SHA256 -ErrorAction SilentlyContinue
+    Assert-True ($null -eq $wildcardNullAuth) "Reproduced original Get-FileHash -Path wildcard null return on [...nextauth] path"
+
+    # Verify Get-FileSha256Strict succeeds on all realistic paths and distinguishes [a] from wildcard decoy a
+    $hId = Get-FileSha256Strict -FilePath $sampleIdPath
+    $hAuth = Get-FileSha256Strict -FilePath $sampleNextAuthPath
+    $hNested = Get-FileSha256Strict -FilePath $sampleNestedPath
+    $hSpace = Get-FileSha256Strict -FilePath $sampleSpacePath
+    $hEmpty = Get-FileSha256Strict -FilePath $sampleEmptyPath
+    $hLitA = Get-FileSha256Strict -FilePath $sampleBracketA
+    $hDecA = Get-FileSha256Strict -FilePath $sampleDecoyA
+    Assert-True ($hEmpty -eq "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855") "Empty file SHA-256 matches exact empty-string SHA-256"
+    Assert-True ($hLitA -ne $hDecA) "Literal [a] hash ($hLitA) is distinct from wildcard-matching decoy a hash ($hDecA)"
+    Assert-True (($hId -match '^[A-F0-9]{64}$') -and ($hAuth -match '^[A-F0-9]{64}$') -and ($hNested -match '^[A-F0-9]{64}$') -and ($hSpace -match '^[A-F0-9]{64}$')) "All bracketed/nested/spaced files hashed cleanly via Get-FileSha256Strict"
+
+    # Verify fail-closed negative cases: missing file & directory passed as file
+    $missingFailed = $false
+    try { [void](Get-FileSha256Strict -FilePath (Join-Path $s3NextRoot "nonexistent-[id].js")) } catch { $missingFailed = $true }
+    Assert-True $missingFailed "Get-FileSha256Strict fails closed on missing file"
+    $dirFailed = $false
+    try { [void](Get-FileSha256Strict -FilePath $s3NextRoot) } catch { $dirFailed = $true }
+    Assert-True $dirFailed "Get-FileSha256Strict fails closed when directory passed as file"
+
+    # Verify Scenario 3 rolled-back .next inventory contains all 9 realistic files and matches pre-cutover manifest
+    $postS3Manifest = Get-DirectoryHashManifest -RootDir $s3NextRoot
+    Assert-True ($postS3Manifest.Count -eq 9) "Scenario 3 rolled-back .next contains all 9 realistic files (actual=$($postS3Manifest.Count))"
+    Assert-True ($postS3Manifest.Contains("server\app\api\decoy\[a]\route.js") -and $postS3Manifest.Contains("server\app\api\decoy\a\route.js")) "Rolled-back manifest preserves both literal [a] and decoy a"
+    Write-Host "LITERAL_PATH_HASH_REGRESSION_VERIFIED"
 
     Write-Host "`n=== ALL 3 GATE 2C-C SIMULATION SCENARIOS + REAL PID CHECKS PASSED ==="
     exit 0

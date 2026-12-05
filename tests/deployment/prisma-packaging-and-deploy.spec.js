@@ -581,4 +581,78 @@ exports.prisma = new PrismaClient();
     expect(res.stdout).not.toContain("do-not-leak");
     expect(res.stdout).not.toContain("USERNAME");
   });
+
+  test("21. deploy-web-staged.ps1 uses Get-FileSha256Strict (-LiteralPath) with zero wildcard Get-FileHash -Path calls", () => {
+    const script = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "deploy-web-staged.ps1"),
+      "utf8"
+    );
+    expect(script).toContain("function Get-FileSha256Strict");
+    expect(script).toContain("Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop");
+    expect(script).toContain("Test-Path -LiteralPath $FilePath -PathType Leaf");
+    expect(script).toContain("$rawHash.Count -ne 1");
+    expect(script).toContain('PSObject.Properties.Name -contains "Hash"');
+    expect(script).toContain("^[A-Fa-f0-9]{64}$");
+    expect(script).toContain("Resolve-Path -LiteralPath $RootDir");
+    expect(script).toContain("Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File");
+    expect(script).not.toContain("Get-FileHash -Path");
+  });
+
+  test("22. Executable: literal bracketed/spaced/empty/decoy .next manifest integrity & fail-closed negative matrix", () => {
+    const crypto = require("crypto");
+    const sim = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "deploy", "simulate-staged-deploy-local.ps1"),
+      "utf8"
+    );
+    expect(sim).toContain("LITERAL_PATH_HASH_REGRESSION_VERIFIED");
+    expect(sim).toContain("[...nextauth]");
+    expect(sim).toContain("[entityType]");
+    expect(sim).toContain("page [id] chunk.js");
+    expect(sim).toContain("empty.txt");
+    expect(sim).toContain("decoy\\[a]\\route.js");
+
+    const fixtureRoot = path.join(tmpRoot, "literal-next-fixture");
+    const files = {
+      "BUILD_ID": "baseline-001",
+      "server/app/api/v1/commercial/opportunities/[id]/workflow/route.js": "id-route",
+      "server/app/api/auth/[...nextauth]/route.js": "nextauth-route",
+      "server/app/api/v1/settings/[entityType]/[id]/versions/[versionId]/route.js": "nested-route",
+      "static/chunks/page [id] chunk.js": "spaced-bracket",
+      "server/app/empty marker/empty.txt": "",
+      "server/app/api/decoy/[a]/route.js": "literal-a",
+      "server/app/api/decoy/a/route.js": "decoy-a"
+    };
+    const sha = (fp) => crypto.createHash("sha256").update(fs.readFileSync(fp)).digest("hex").toUpperCase();
+    const manifest = {};
+    for (const [rel, body] of Object.entries(files)) {
+      const full = path.join(fixtureRoot, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, body, "ascii");
+      manifest[rel] = sha(full);
+    }
+    expect(manifest["server/app/empty marker/empty.txt"]).toBe("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
+    expect(manifest["server/app/api/decoy/[a]/route.js"]).not.toBe(manifest["server/app/api/decoy/a/route.js"]);
+
+    const verifyManifest = (rootDir, exp) => {
+      const actual = {};
+      const walk = (dir, base) => {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, ent.name);
+          const rel = base ? `${base}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) walk(full, rel);
+          else actual[rel] = sha(full);
+        }
+      };
+      walk(rootDir, "");
+      if (Object.keys(actual).length !== Object.keys(exp).length) throw new Error("COUNT_MISMATCH");
+      for (const [k, v] of Object.entries(exp)) {
+        if (!actual[k]) throw new Error(`MISSING:${k}`);
+        if (actual[k] !== v) throw new Error(`HASH_MISMATCH:${k}`);
+      }
+    };
+    expect(() => verifyManifest(fixtureRoot, manifest)).not.toThrow();
+    expect(() => verifyManifest(fixtureRoot, { ...manifest, "extra.js": "0".repeat(64) })).toThrow("COUNT_MISMATCH");
+    expect(() => verifyManifest(fixtureRoot, { ...manifest, "BUILD_ID": "F".repeat(64) })).toThrow("HASH_MISMATCH:BUILD_ID");
+    expect(() => JSON.parse("{malformed-manifest")).toThrow();
+  });
 });

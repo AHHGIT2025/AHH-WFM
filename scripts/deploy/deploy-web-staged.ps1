@@ -81,7 +81,7 @@ function Save-Manifest {
         $manifest.originalError = $OriginalError
     }
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
-    $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $manifestPath -Encoding UTF8
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 }
 
 function Invoke-CheckedCommand {
@@ -118,14 +118,40 @@ function Get-Pm2ProcessList {
     return @((($sanitized -join "`n") | ConvertFrom-Json))
 }
 
+function Get-FileSha256Strict {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath
+    )
+    if ([string]::IsNullOrWhiteSpace($FilePath)) {
+        throw "BLOCKED: Get-FileSha256Strict requires a non-empty file path."
+    }
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw "BLOCKED: Required file missing or not a leaf file: $FilePath"
+    }
+    $rawHash = @(Get-FileHash -LiteralPath $FilePath -Algorithm SHA256 -ErrorAction Stop)
+    if ($rawHash.Count -ne 1) {
+        throw "BLOCKED: Expected exactly 1 SHA-256 hash result for '$FilePath', got $($rawHash.Count)."
+    }
+    $entry = $rawHash[0]
+    if ($null -eq $entry -or -not ($entry.PSObject.Properties.Name -contains "Hash")) {
+        throw "BLOCKED: SHA-256 hash result missing required 'Hash' property for '$FilePath'."
+    }
+    $hex = [string]$entry.Hash
+    if ($hex -notmatch '^[A-Fa-f0-9]{64}$') {
+        throw "BLOCKED: Invalid SHA-256 digest '$hex' for '$FilePath'."
+    }
+    return $hex.ToUpperInvariant()
+}
+
 function Get-DirectoryHashManifest {
     param([string]$RootDir)
-    $resolvedRoot = (Resolve-Path $RootDir).Path.TrimEnd('\')
+    $resolvedRoot = (Resolve-Path -LiteralPath $RootDir).Path.TrimEnd('\')
     $manifestMap = [ordered]@{}
-    $files = @(Get-ChildItem -Path $resolvedRoot -Recurse -File | Sort-Object FullName)
+    $files = @(Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File | Sort-Object FullName)
     foreach ($f in $files) {
         $rel = $f.FullName.Substring($resolvedRoot.Length + 1)
-        $manifestMap[$rel] = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+        $manifestMap[$rel] = Get-FileSha256Strict -FilePath $f.FullName
     }
     return $manifestMap
 }
@@ -136,7 +162,7 @@ function Assert-DirectoryMatchesManifest {
         [System.Collections.IDictionary]$ExpectedManifest,
         [string]$Label
     )
-    if (-not (Test-Path $RootDir)) {
+    if (-not (Test-Path -LiteralPath $RootDir)) {
         throw "Verification failed ($Label): directory missing: $RootDir"
     }
     $actual = Get-DirectoryHashManifest -RootDir $RootDir
@@ -246,19 +272,19 @@ function Invoke-ZeroRebuildRollback {
         Invoke-CheckedCommand -FilePath "git" -ArgumentList @("-C", $LiveRepo, "checkout", "--detach", $ExpectedBaselineSha) -Label "git checkout baseline"
 
         if ((Test-Path $snapshotDbDistIndex) -and (Test-Path (Split-Path $liveDbDistIndex))) {
-            Copy-Item -Force -Path $snapshotDbDistIndex -Destination $liveDbDistIndex
+            Copy-Item -Force -LiteralPath $snapshotDbDistIndex -Destination $liveDbDistIndex
         }
         if ((Test-Path $snapshotDbDistDts) -and (Test-Path (Split-Path $liveDbDistDts))) {
-            Copy-Item -Force -Path $snapshotDbDistDts -Destination $liveDbDistDts
+            Copy-Item -Force -LiteralPath $snapshotDbDistDts -Destination $liveDbDistDts
         }
 
         if (Test-Path $liveNextDir) {
-            Remove-Item -Recurse -Force $liveNextDir
+            Remove-Item -Recurse -Force -LiteralPath $liveNextDir
         }
         if (Test-Path $livePrevNextDir) {
-            Move-Item -Path $livePrevNextDir -Destination $liveNextDir
+            Move-Item -LiteralPath $livePrevNextDir -Destination $liveNextDir
         } elseif (Test-Path $snapshotDir) {
-            Copy-Item -Recurse -Force -Path $snapshotDir -Destination $liveNextDir
+            Copy-Item -Recurse -Force -LiteralPath $snapshotDir -Destination $liveNextDir
         } else {
             throw "No verified .next snapshot found for rollback."
         }
@@ -269,12 +295,12 @@ function Invoke-ZeroRebuildRollback {
         }
         Assert-DirectoryMatchesManifest -RootDir $liveNextDir -ExpectedManifest $liveNextManifest -Label "post-rollback .next"
         if ($liveDbDistIndexSha256) {
-            if (-not (Test-Path $liveDbDistIndex) -or ((Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistIndexSha256)) {
+            if (-not (Test-Path $liveDbDistIndex) -or ((Get-FileSha256Strict -FilePath $liveDbDistIndex) -ne $liveDbDistIndexSha256)) {
                 throw "Post-rollback verification failed: dist/index.js SHA-256 mismatch."
             }
         }
         if ($liveDbDistDtsSha256) {
-            if (-not (Test-Path $liveDbDistDts) -or ((Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistDtsSha256)) {
+            if (-not (Test-Path $liveDbDistDts) -or ((Get-FileSha256Strict -FilePath $liveDbDistDts) -ne $liveDbDistDtsSha256)) {
                 throw "Post-rollback verification failed: dist/index.d.ts SHA-256 mismatch."
             }
         }
@@ -347,7 +373,7 @@ try {
     if (-not (Test-Path $liveEngineDll)) {
         throw "BLOCKED: Live Prisma query engine DLL missing: $liveEngineDll"
     }
-    $liveEngineSha256 = (Get-FileHash -Path $liveEngineDll -Algorithm SHA256).Hash.ToUpperInvariant()
+    $liveEngineSha256 = Get-FileSha256Strict -FilePath $liveEngineDll
 
     # Capture immutable pre-cutover snapshot of ALL release-dependent artifacts BEFORE any build or stop
     if (-not (Test-Path (Join-Path $liveNextDir "BUILD_ID"))) {
@@ -358,30 +384,30 @@ try {
         throw "BLOCKED: Live .next directory contains zero files."
     }
     if (Test-Path $liveDbDistIndex) {
-        $liveDbDistIndexSha256 = (Get-FileHash -Path $liveDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant()
+        $liveDbDistIndexSha256 = (Get-FileSha256Strict -FilePath $liveDbDistIndex)
     }
     if (Test-Path $liveDbDistDts) {
-        $liveDbDistDtsSha256 = (Get-FileHash -Path $liveDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant()
+        $liveDbDistDtsSha256 = (Get-FileSha256Strict -FilePath $liveDbDistDts)
     }
 
     New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
-    Copy-Item -Recurse -Force -Path $liveNextDir -Destination $snapshotDir
+    Copy-Item -Recurse -Force -LiteralPath $liveNextDir -Destination $snapshotDir
     if (Test-Path $liveDbDistIndex) {
-        Copy-Item -Force -Path $liveDbDistIndex -Destination $snapshotDbDistIndex
+        Copy-Item -Force -LiteralPath $liveDbDistIndex -Destination $snapshotDbDistIndex
     }
     if (Test-Path $liveDbDistDts) {
-        Copy-Item -Force -Path $liveDbDistDts -Destination $snapshotDbDistDts
+        Copy-Item -Force -LiteralPath $liveDbDistDts -Destination $snapshotDbDistDts
     }
 
     # Verify COMPLETE pre-cutover snapshot file inventory and SHA-256 hashes BEFORE any staging build or PM2 stop
     Assert-DirectoryMatchesManifest -RootDir $snapshotDir -ExpectedManifest $liveNextManifest -Label "pre-cutover .next snapshot"
     if ($liveDbDistIndexSha256) {
-        if (-not (Test-Path $snapshotDbDistIndex) -or ((Get-FileHash -Path $snapshotDbDistIndex -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistIndexSha256)) {
+        if (-not (Test-Path $snapshotDbDistIndex) -or ((Get-FileSha256Strict -FilePath $snapshotDbDistIndex) -ne $liveDbDistIndexSha256)) {
             throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.js SHA-256 mismatch."
         }
     }
     if ($liveDbDistDtsSha256) {
-        if (-not (Test-Path $snapshotDbDistDts) -or ((Get-FileHash -Path $snapshotDbDistDts -Algorithm SHA256).Hash.ToUpperInvariant() -ne $liveDbDistDtsSha256)) {
+        if (-not (Test-Path $snapshotDbDistDts) -or ((Get-FileSha256Strict -FilePath $snapshotDbDistDts) -ne $liveDbDistDtsSha256)) {
             throw "BLOCKED: Incomplete pre-cutover snapshot - dist/index.d.ts SHA-256 mismatch."
         }
     }
@@ -392,7 +418,7 @@ try {
         dbDistIndexSha256  = $liveDbDistIndexSha256
         dbDistDtsSha256    = $liveDbDistDtsSha256
         sharedEngineSha256 = $liveEngineSha256
-    } | ConvertTo-Json -Depth 6 | Set-Content -Path $snapshotManifestPath -Encoding UTF8
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $snapshotManifestPath -Encoding UTF8
 
     $manifest.snapshotVerified = $true
     Save-Manifest -Status "PREFLIGHT_AND_SNAPSHOT_COMPLETE"
@@ -413,7 +439,7 @@ try {
 
     # Confirm staged engine DLL matches live shared DLL SHA-256 (fail closed rather than overwriting shared mobile/worker DLL)
     $stagedEngineDll = Join-Path $stagingDir "packages\database\dist\generated\client\query_engine-windows.dll.node"
-    $stagedEngineSha256 = (Get-FileHash -Path $stagedEngineDll -Algorithm SHA256).Hash
+    $stagedEngineSha256 = Get-FileSha256Strict -FilePath $stagedEngineDll
     if ($stagedEngineSha256 -ne $liveEngineSha256) {
         throw "BLOCKED: Staged Prisma engine DLL SHA-256 ($stagedEngineSha256) != live shared DLL SHA-256 ($liveEngineSha256). Full maintenance window required."
     }
@@ -446,18 +472,18 @@ try {
 
         # Copy portable compiled database entrypoint (contains __dirname-anchored engine resolution, zero staging paths)
         if (Test-Path $stagedDbDistIndex) {
-            Copy-Item -Force -Path $stagedDbDistIndex -Destination $liveDbDistIndex
+            Copy-Item -Force -LiteralPath $stagedDbDistIndex -Destination $liveDbDistIndex
         }
         if (Test-Path $stagedDbDistDts) {
-            Copy-Item -Force -Path $stagedDbDistDts -Destination $liveDbDistDts
+            Copy-Item -Force -LiteralPath $stagedDbDistDts -Destination $liveDbDistDts
         }
 
         # Verify live compiled database runtime resolves its co-located engine DLL cleanly (zero DB writes)
         Invoke-CheckedCommand -FilePath "node" -ArgumentList @("scripts/verify-prisma-engine.js", "--root=$LiveRepo", "--allow-staging-dirname", "--check-runtime") -WorkingDirectory $LiveRepo -Label "live runtime Prisma engine check"
 
         # Atomic swap of apps/web/.next
-        Move-Item -Path $liveNextDir -Destination $livePrevNextDir
-        Copy-Item -Recurse -Force -Path $stagedNextDir -Destination $liveNextDir
+        Move-Item -LiteralPath $liveNextDir -Destination $livePrevNextDir
+        Copy-Item -Recurse -Force -LiteralPath $stagedNextDir -Destination $liveNextDir
 
         Invoke-CheckedCommand -FilePath "pm2" -ArgumentList @("start", $Pm2ProcessName) -Label "pm2 start $Pm2ProcessName"
         Start-Sleep -Seconds 5
@@ -469,7 +495,7 @@ try {
 
         # Cleanup previous .next after verified cutover
         if (Test-Path $livePrevNextDir) {
-            Remove-Item -Recurse -Force $livePrevNextDir
+            Remove-Item -Recurse -Force -LiteralPath $livePrevNextDir
         }
         Save-Manifest -Status "DEPLOY_VERIFIED"
         Write-Host "=== DEPLOY_VERIFIED - $TargetSha live on $Pm2ProcessName (port $HealthPort) ==="
@@ -495,7 +521,7 @@ try {
             # Ignore worktree cleanup error and fall back to directory removal
         }
         if (Test-Path $stagingDir) {
-            Remove-Item -Recurse -Force $stagingDir -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force -LiteralPath $stagingDir -ErrorAction SilentlyContinue
         }
     }
 }
