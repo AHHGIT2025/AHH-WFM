@@ -874,7 +874,40 @@ try {
     Assert-True ($null -ne $fnAst) "Located real Get-DescendantPids function definition in deploy-web-staged.ps1"
     Invoke-Expression $fnAst.Extent.Text
 
-    # Case A: Deterministic single-process fixture (ProcessStartInfo with CreateNoWindow=$true avoids spurious conhost.exe)
+    # Case A1: Existing simulator listener process fixture ($simServerProc.Id) - preserves original static & runtime contract
+    $simRootPid = [int]$simServerProc.Id
+    [int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))
+    Assert-True ($singlePids -contains $simRootPid) "Real Get-DescendantPids flat [int[]] includes direct listener PID ($simRootPid) via -contains"
+    $simHasNested = $false
+    foreach ($elem in $singlePids) {
+        if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
+            $simHasNested = $true
+        }
+    }
+    Assert-True (-not $simHasNested) "Case A1 Get-DescendantPids returns flat integer collection with zero nested arrays"
+    $uniqueSimPids = @($singlePids | Select-Object -Unique)
+    Assert-True ($uniqueSimPids.Count -eq $singlePids.Count) "Case A1 Get-DescendantPids returns zero duplicate PIDs ($($singlePids -join ','))"
+
+    # Independently establish expected Win32_Process descendant inventory for $simServerProc.Id
+    $expectedConhostPath = Join-Path $env:SystemRoot "System32\conhost.exe"
+    $simOsChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $simRootPid" -ErrorAction SilentlyContinue)
+    $expectedSimTreePids = @($simRootPid)
+    foreach ($ch in $simOsChildren) {
+        $chPid = [int]$ch.ProcessId
+        $chName = [string]$ch.Name
+        $chPath = [string]$ch.ExecutablePath
+        $chParent = [int]$ch.ParentProcessId
+        $isLegitConhost = ($chName -ieq "conhost.exe") -and ($chParent -eq $simRootPid) -and ($chPath -ieq $expectedConhostPath)
+        Assert-True $isLegitConhost "Case A1 listener child PID $chPid ($chName, parent=$chParent, path=$chPath) must be strictly verified System32 conhost.exe"
+        $grandChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $chPid" -ErrorAction SilentlyContinue)
+        Assert-True ($grandChildren.Count -eq 0) "Case A1 verified conhost.exe ($chPid) must have zero unexpected descendants (found=$($grandChildren.Count))"
+        $expectedSimTreePids += $chPid
+    }
+    $missingSimExpected = @($expectedSimTreePids | Where-Object { $singlePids -notcontains $_ })
+    $unexpectedSimActual = @($singlePids | Where-Object { $expectedSimTreePids -notcontains $_ })
+    Assert-True ($missingSimExpected.Count -eq 0 -and $unexpectedSimActual.Count -eq 0 -and $singlePids.Count -eq $expectedSimTreePids.Count) "Case A1 exact process-tree membership verified (actual=[$($singlePids -join ',')], expected=[$($expectedSimTreePids -join ',')])"
+
+    # Case A2: Dedicated windowless single-process fixture (ProcessStartInfo with CreateNoWindow=$true)
     $singlePsi = New-Object System.Diagnostics.ProcessStartInfo
     $singlePsi.FileName = $nodeExe
     $singlePsi.Arguments = '-e "setTimeout(function(){}, 30000);"'
@@ -886,50 +919,38 @@ try {
     try {
         Start-Sleep -Milliseconds 150
         $singleFixtureProc.Refresh()
-        Assert-True (-not $singleFixtureProc.HasExited) "Case A single-process fixture ($($singleFixtureProc.Id)) is alive during Get-DescendantPids check"
-        $singleRootPid = [int]$singleFixtureProc.Id
+        Assert-True (-not $singleFixtureProc.HasExited) "Case A2 windowless single-process fixture ($($singleFixtureProc.Id)) is alive during Get-DescendantPids check"
+        $isolatedRootPid = [int]$singleFixtureProc.Id
 
-        # Capture raw return value without masking defective types
-        $rawSingle = Get-DescendantPids -RootPid $singleRootPid
-        $rawTypeValid = ($rawSingle -is [int]) -or ($rawSingle -is [int[]])
-        Assert-True $rawTypeValid "Real Get-DescendantPids returns flat integer contract (actualType=$($rawSingle.GetType().FullName))"
+        # Independently verify zero Win32_Process descendants for windowless fixture
+        $isolatedOsChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $isolatedRootPid" -ErrorAction SilentlyContinue)
+        Assert-True ($isolatedOsChildren.Count -eq 0) "Case A2 windowless fixture ($isolatedRootPid) independently verified to have zero Win32_Process descendants (found=$($isolatedOsChildren.Count))"
 
-        $singleList = @($rawSingle)
-        $hasNested = $false
-        foreach ($elem in $singleList) {
+        # Capture raw return value without type conversion or array wrapping masking defective production shape
+        $rawIsolated = Get-DescendantPids -RootPid $isolatedRootPid
+        $rawTypeValid = ($rawIsolated -is [int]) -or ($rawIsolated -is [int[]])
+        Assert-True $rawTypeValid "Case A2 raw Get-DescendantPids return type is flat integer contract (actualType=$($rawIsolated.GetType().FullName))"
+
+        $isolatedList = @($rawIsolated)
+        $isolatedHasNested = $false
+        foreach ($elem in $isolatedList) {
             if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
-                $hasNested = $true
+                $isolatedHasNested = $true
             }
         }
-        Assert-True (-not $hasNested) "Real Get-DescendantPids returns zero nested arrays or non-integer elements"
-
-        $uniqueSingle = @($singleList | Select-Object -Unique)
-        Assert-True ($uniqueSingle.Count -eq $singleList.Count) "Real Get-DescendantPids returns zero duplicate PIDs ($($singleList -join ','))"
-
-        # Independently verify actual Win32_Process children; reject any unexpected descendant
-        $osChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $singleRootPid" -ErrorAction SilentlyContinue)
-        $expectedConhostPath = Join-Path $env:SystemRoot "System32\conhost.exe"
-        $expectedTreePids = @($singleRootPid)
-        foreach ($ch in $osChildren) {
-            $chName = [string]$ch.Name
-            $chPath = [string]$ch.ExecutablePath
-            $chParent = [int]$ch.ParentProcessId
-            $isLegitConhost = ($chName -ieq "conhost.exe") -and ($chParent -eq $singleRootPid) -and ($chPath -ieq $expectedConhostPath)
-            Assert-True $isLegitConhost "Case A fixture child PID $($ch.ProcessId) ($chName, path=$chPath) must be strictly verified System32 conhost.exe or absent"
-            $expectedTreePids += [int]$ch.ProcessId
-        }
-        $missingExpected = @($expectedTreePids | Where-Object { $singleList -notcontains $_ })
-        $unexpectedActual = @($singleList | Where-Object { $expectedTreePids -notcontains $_ })
-        Assert-True ($missingExpected.Count -eq 0 -and $unexpectedActual.Count -eq 0 -and $singleList.Count -eq $expectedTreePids.Count) "Real Get-DescendantPids exact process-tree membership verified (actual=[$($singleList -join ',')], expected=[$($expectedTreePids -join ',')])"
-
-        [int[]]$singlePids = @($singleList)
-        Assert-True (($singlePids[0] -is [int]) -and ($singlePids -contains $singleRootPid)) "Real Get-DescendantPids flat [int[]] matches direct listener PID via -contains"
+        Assert-True (-not $isolatedHasNested) "Case A2 Get-DescendantPids returns zero nested arrays or non-integer elements"
+        $uniqueIsolated = @($isolatedList | Select-Object -Unique)
+        Assert-True ($uniqueIsolated.Count -eq $isolatedList.Count) "Case A2 Get-DescendantPids returns zero duplicate PIDs ($($isolatedList -join ','))"
+        Assert-True ($isolatedList.Count -eq 1) "Case A2 genuine single-process Get-DescendantPids returns strict Count -eq 1 (actual=$($isolatedList.Count), pids=[$($isolatedList -join ',')])"
+        Assert-True (([int]$isolatedList[0] -eq $isolatedRootPid) -and ($isolatedList -contains $isolatedRootPid)) "Case A2 single-process Get-DescendantPids returns exact root PID ($isolatedRootPid)"
     } finally {
         if ($singleFixtureProc -and -not $singleFixtureProc.HasExited) {
             try { $singleFixtureProc.Kill() } catch {}
             try { [void]$singleFixtureProc.WaitForExit(3000) } catch {}
         }
         if ($singleFixtureProc) {
+            $singleFixtureProc.Refresh()
+            Assert-True ($singleFixtureProc.HasExited) "Case A2 windowless single-process fixture cleaned up cleanly"
             try { $singleFixtureProc.Dispose() } catch {}
         }
     }
