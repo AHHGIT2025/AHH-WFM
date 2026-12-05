@@ -874,10 +874,65 @@ try {
     Assert-True ($null -ne $fnAst) "Located real Get-DescendantPids function definition in deploy-web-staged.ps1"
     Invoke-Expression $fnAst.Extent.Text
 
-    # Case A: Direct single-PID listener ($simServerProc.Id has no child processes)
-    [int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))
-    Assert-True ($singlePids.Count -eq 1) "Real Get-DescendantPids returns flat count=1 for single-PID process ($($simServerProc.Id))"
-    Assert-True (($singlePids[0] -is [int]) -and ($singlePids -contains [int]$simServerProc.Id)) "Real Get-DescendantPids flat [int[]] matches direct listener PID via -contains"
+    # Case A: Deterministic single-process fixture (ProcessStartInfo with CreateNoWindow=$true avoids spurious conhost.exe)
+    $singlePsi = New-Object System.Diagnostics.ProcessStartInfo
+    $singlePsi.FileName = $nodeExe
+    $singlePsi.Arguments = '-e "setTimeout(function(){}, 30000);"'
+    $singlePsi.UseShellExecute = $false
+    $singlePsi.CreateNoWindow = $true
+    $singleFixtureProc = New-Object System.Diagnostics.Process
+    $singleFixtureProc.StartInfo = $singlePsi
+    [void]$singleFixtureProc.Start()
+    try {
+        Start-Sleep -Milliseconds 150
+        $singleFixtureProc.Refresh()
+        Assert-True (-not $singleFixtureProc.HasExited) "Case A single-process fixture ($($singleFixtureProc.Id)) is alive during Get-DescendantPids check"
+        $singleRootPid = [int]$singleFixtureProc.Id
+
+        # Capture raw return value without masking defective types
+        $rawSingle = Get-DescendantPids -RootPid $singleRootPid
+        $rawTypeValid = ($rawSingle -is [int]) -or ($rawSingle -is [int[]])
+        Assert-True $rawTypeValid "Real Get-DescendantPids returns flat integer contract (actualType=$($rawSingle.GetType().FullName))"
+
+        $singleList = @($rawSingle)
+        $hasNested = $false
+        foreach ($elem in $singleList) {
+            if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
+                $hasNested = $true
+            }
+        }
+        Assert-True (-not $hasNested) "Real Get-DescendantPids returns zero nested arrays or non-integer elements"
+
+        $uniqueSingle = @($singleList | Select-Object -Unique)
+        Assert-True ($uniqueSingle.Count -eq $singleList.Count) "Real Get-DescendantPids returns zero duplicate PIDs ($($singleList -join ','))"
+
+        # Independently verify actual Win32_Process children; reject any unexpected descendant
+        $osChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $singleRootPid" -ErrorAction SilentlyContinue)
+        $expectedConhostPath = Join-Path $env:SystemRoot "System32\conhost.exe"
+        $expectedTreePids = @($singleRootPid)
+        foreach ($ch in $osChildren) {
+            $chName = [string]$ch.Name
+            $chPath = [string]$ch.ExecutablePath
+            $chParent = [int]$ch.ParentProcessId
+            $isLegitConhost = ($chName -ieq "conhost.exe") -and ($chParent -eq $singleRootPid) -and ($chPath -ieq $expectedConhostPath)
+            Assert-True $isLegitConhost "Case A fixture child PID $($ch.ProcessId) ($chName, path=$chPath) must be strictly verified System32 conhost.exe or absent"
+            $expectedTreePids += [int]$ch.ProcessId
+        }
+        $missingExpected = @($expectedTreePids | Where-Object { $singleList -notcontains $_ })
+        $unexpectedActual = @($singleList | Where-Object { $expectedTreePids -notcontains $_ })
+        Assert-True ($missingExpected.Count -eq 0 -and $unexpectedActual.Count -eq 0 -and $singleList.Count -eq $expectedTreePids.Count) "Real Get-DescendantPids exact process-tree membership verified (actual=[$($singleList -join ',')], expected=[$($expectedTreePids -join ',')])"
+
+        [int[]]$singlePids = @($singleList)
+        Assert-True (($singlePids[0] -is [int]) -and ($singlePids -contains $singleRootPid)) "Real Get-DescendantPids flat [int[]] matches direct listener PID via -contains"
+    } finally {
+        if ($singleFixtureProc -and -not $singleFixtureProc.HasExited) {
+            try { $singleFixtureProc.Kill() } catch {}
+            try { [void]$singleFixtureProc.WaitForExit(3000) } catch {}
+        }
+        if ($singleFixtureProc) {
+            try { $singleFixtureProc.Dispose() } catch {}
+        }
+    }
 
     # Case B: Parent-child process hierarchy ($PID spawned $simServerProc.Id via Start-Process)
     [int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))
