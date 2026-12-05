@@ -877,7 +877,7 @@ try {
     # Case A1: Existing simulator listener process fixture ($simServerProc.Id) - preserves original static & runtime contract
     $simRootPid = [int]$simServerProc.Id
     [int[]]$singlePids = @(Get-DescendantPids -RootPid ([int]$simServerProc.Id))
-    Assert-True ($singlePids -contains $simRootPid) "Real Get-DescendantPids flat [int[]] includes direct listener PID ($simRootPid) via -contains"
+    Assert-True ($singlePids -contains $simRootPid) "Real Get-DescendantPids flat [int[]] matches direct listener PID via -contains"
     $simHasNested = $false
     foreach ($elem in $singlePids) {
         if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
