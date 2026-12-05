@@ -907,53 +907,71 @@ try {
     $unexpectedSimActual = @($singlePids | Where-Object { $expectedSimTreePids -notcontains $_ })
     Assert-True ($missingSimExpected.Count -eq 0 -and $unexpectedSimActual.Count -eq 0 -and $singlePids.Count -eq $expectedSimTreePids.Count) "Case A1 exact process-tree membership verified (actual=[$($singlePids -join ',')], expected=[$($expectedSimTreePids -join ',')])"
 
-    # Case A2: Dedicated windowless single-process fixture (ProcessStartInfo with CreateNoWindow=$true)
-    $singlePsi = New-Object System.Diagnostics.ProcessStartInfo
-    $singlePsi.FileName = $nodeExe
-    $singlePsi.Arguments = '-e "setTimeout(function(){}, 30000);"'
-    $singlePsi.UseShellExecute = $false
-    $singlePsi.CreateNoWindow = $true
-    $singleFixtureProc = New-Object System.Diagnostics.Process
-    $singleFixtureProc.StartInfo = $singlePsi
-    [void]$singleFixtureProc.Start()
-    try {
-        Start-Sleep -Milliseconds 150
-        $singleFixtureProc.Refresh()
-        Assert-True (-not $singleFixtureProc.HasExited) "Case A2 windowless single-process fixture ($($singleFixtureProc.Id)) is alive during Get-DescendantPids check"
-        $isolatedRootPid = [int]$singleFixtureProc.Id
+    # Case A2: Genuine single-process leaf verification reusing independently verified Case A1 inventory
+    $leafPid = 0
+    $leafReason = ""
+    $leafExpectedParent = 0
+    $leafExpectedPath = ""
+    if ($simOsChildren.Count -eq 0) {
+        $leafPid = $simRootPid
+        $leafReason = "simRoot_zero_descendants"
+        $leafExpectedParent = [int]$PID
+        $leafExpectedPath = (Get-Item -LiteralPath $nodeExe -ErrorAction Stop).FullName
+    } elseif ($simOsChildren.Count -eq 1) {
+        $leafPid = [int]$simOsChildren[0].ProcessId
+        $leafReason = "verified_conhost_leaf"
+        $leafExpectedParent = $simRootPid
+        $leafExpectedPath = $expectedConhostPath
+    } else {
+        Assert-True $false "Case A2 rejected unexpected Case A1 child count ($($simOsChildren.Count)); expected 0 or 1 verified leaf"
+    }
+    Assert-True ($leafPid -gt 0) "Case A2 selected valid leaf PID ($leafPid, reason=$leafReason)"
 
-        # Independently verify zero Win32_Process descendants for windowless fixture
-        $isolatedOsChildren = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $isolatedRootPid" -ErrorAction SilentlyContinue)
-        Assert-True ($isolatedOsChildren.Count -eq 0) "Case A2 windowless fixture ($isolatedRootPid) independently verified to have zero Win32_Process descendants (found=$($isolatedOsChildren.Count))"
+    # Pre-invocation fail-closed liveness, identity, creation-time, parent, executable and zero-descendant checks
+    $leafLiveBefore = Get-Process -Id $leafPid -ErrorAction Stop
+    Assert-True (($null -ne $leafLiveBefore) -and ([int]$leafLiveBefore.Id -eq $leafPid)) "Case A2 leaf PID ($leafPid) is alive before Get-DescendantPids"
+    $leafCimRowsBefore = @(Get-CimInstance Win32_Process -Filter "ProcessId = $leafPid" -ErrorAction Stop)
+    Assert-True ($leafCimRowsBefore.Count -eq 1) "Case A2 Win32_Process pre-check returned exact 1 row for leaf PID ($leafPid)"
+    $leafCimBefore = $leafCimRowsBefore[0]
+    $leafCreationBefore = [string]$leafCimBefore.CreationDate
+    $leafNameBefore = [string]$leafCimBefore.Name
+    $leafPathBefore = [string]$leafCimBefore.ExecutablePath
+    $leafParentBefore = [int]$leafCimBefore.ParentProcessId
+    Assert-True (-not [string]::IsNullOrWhiteSpace($leafCreationBefore)) "Case A2 leaf PID ($leafPid) CreationDate captured ($leafCreationBefore)"
+    Assert-True ($leafParentBefore -eq $leafExpectedParent) "Case A2 leaf PID ($leafPid) parent ($leafParentBefore) matches expected parent ($leafExpectedParent)"
+    Assert-True ($leafPathBefore -ieq $leafExpectedPath) "Case A2 leaf PID ($leafPid) trusted executable path verified ($leafPathBefore)"
+    $leafChildrenBefore = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $leafPid" -ErrorAction Stop)
+    Assert-True ($leafChildrenBefore.Count -eq 0) "Case A2 leaf PID ($leafPid) independently verified via Win32_Process to have zero descendants before invocation (found=$($leafChildrenBefore.Count))"
 
-        # Capture raw return value without type conversion or array wrapping masking defective production shape
-        $rawIsolated = Get-DescendantPids -RootPid $isolatedRootPid
-        $rawTypeValid = ($rawIsolated -is [int]) -or ($rawIsolated -is [int[]])
-        Assert-True $rawTypeValid "Case A2 raw Get-DescendantPids return type is flat integer contract (actualType=$($rawIsolated.GetType().FullName))"
+    # Invoke production Get-DescendantPids directly and validate raw return shape without wrapper masking
+    $rawLeaf = Get-DescendantPids -RootPid $leafPid
+    Assert-True ($null -ne $rawLeaf) "Case A2 raw Get-DescendantPids return must not be null"
+    $rawLeafTypeValid = ($rawLeaf -is [int]) -or ($rawLeaf -is [int[]])
+    Assert-True $rawLeafTypeValid "Case A2 raw Get-DescendantPids return type is flat integer contract (actualType=$($rawLeaf.GetType().FullName))"
 
-        $isolatedList = @($rawIsolated)
-        $isolatedHasNested = $false
-        foreach ($elem in $isolatedList) {
-            if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
-                $isolatedHasNested = $true
-            }
-        }
-        Assert-True (-not $isolatedHasNested) "Case A2 Get-DescendantPids returns zero nested arrays or non-integer elements"
-        $uniqueIsolated = @($isolatedList | Select-Object -Unique)
-        Assert-True ($uniqueIsolated.Count -eq $isolatedList.Count) "Case A2 Get-DescendantPids returns zero duplicate PIDs ($($isolatedList -join ','))"
-        Assert-True ($isolatedList.Count -eq 1) "Case A2 genuine single-process Get-DescendantPids returns strict Count -eq 1 (actual=$($isolatedList.Count), pids=[$($isolatedList -join ',')])"
-        Assert-True (([int]$isolatedList[0] -eq $isolatedRootPid) -and ($isolatedList -contains $isolatedRootPid)) "Case A2 single-process Get-DescendantPids returns exact root PID ($isolatedRootPid)"
-    } finally {
-        if ($singleFixtureProc -and -not $singleFixtureProc.HasExited) {
-            try { $singleFixtureProc.Kill() } catch {}
-            try { [void]$singleFixtureProc.WaitForExit(3000) } catch {}
-        }
-        if ($singleFixtureProc) {
-            $singleFixtureProc.Refresh()
-            Assert-True ($singleFixtureProc.HasExited) "Case A2 windowless single-process fixture cleaned up cleanly"
-            try { $singleFixtureProc.Dispose() } catch {}
+    $leafList = @($rawLeaf)
+    $leafHasNested = $false
+    foreach ($elem in $leafList) {
+        if (($elem -is [System.Array]) -or ($elem -is [System.Collections.ICollection]) -or (-not ($elem -is [int]))) {
+            $leafHasNested = $true
         }
     }
+    Assert-True (-not $leafHasNested) "Case A2 Get-DescendantPids returns zero nested arrays or non-integer elements"
+    $uniqueLeaf = @($leafList | Select-Object -Unique)
+    Assert-True ($uniqueLeaf.Count -eq $leafList.Count) "Case A2 Get-DescendantPids returns zero duplicate PIDs ($($leafList -join ','))"
+    Assert-True ($leafList.Count -eq 1) "Case A2 genuine single-process Get-DescendantPids returns strict Count -eq 1 (actual=$($leafList.Count), pids=[$($leafList -join ',')])"
+    Assert-True (([int]$leafList[0] -eq $leafPid) -and ($leafList -contains $leafPid)) "Case A2 single-process Get-DescendantPids returns exact leaf PID ($leafPid)"
+
+    # Post-invocation fail-closed identity, liveness and zero-descendant reconfirmation (PID reuse guard)
+    $leafLiveAfter = Get-Process -Id $leafPid -ErrorAction Stop
+    Assert-True (($null -ne $leafLiveAfter) -and ([int]$leafLiveAfter.Id -eq $leafPid)) "Case A2 leaf PID ($leafPid) remained alive after Get-DescendantPids"
+    $leafCimRowsAfter = @(Get-CimInstance Win32_Process -Filter "ProcessId = $leafPid" -ErrorAction Stop)
+    Assert-True ($leafCimRowsAfter.Count -eq 1) "Case A2 Win32_Process post-check returned exact 1 row for leaf PID ($leafPid)"
+    $leafCimAfter = $leafCimRowsAfter[0]
+    Assert-True (([string]$leafCimAfter.CreationDate -eq $leafCreationBefore) -and ([string]$leafCimAfter.ExecutablePath -ieq $leafPathBefore) -and ([int]$leafCimAfter.ParentProcessId -eq $leafParentBefore)) "Case A2 leaf PID ($leafPid) identity and CreationDate unchanged after Get-DescendantPids (no PID reuse)"
+    $leafChildrenAfter = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $leafPid" -ErrorAction Stop)
+    Assert-True ($leafChildrenAfter.Count -eq 0) "Case A2 leaf PID ($leafPid) independently confirmed zero descendants after invocation (found=$($leafChildrenAfter.Count))"
+    Write-Host "CASE_A2_LEAF_DIAG: leafPid=$leafPid reason=$leafReason exe=$leafNameBefore path=$leafPathBefore parent=$leafParentBefore created=$leafCreationBefore beforeDesc=$($leafChildrenBefore.Count) afterDesc=$($leafChildrenAfter.Count) rawType=$($rawLeaf.GetType().FullName) returned=[$($leafList -join ',')] count=$($leafList.Count) identityPreserved=True"
 
     # Case B: Parent-child process hierarchy ($PID spawned $simServerProc.Id via Start-Process)
     [int[]]$parentChildPids = @(Get-DescendantPids -RootPid ([int]$PID))
